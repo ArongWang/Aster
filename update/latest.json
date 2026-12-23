@@ -1,15 +1,47 @@
 {
-	"version": "1.1.3",
-	"releasedAt": "2026-12-14",
+	"version": "1.1.8",
+	"releasedAt": "2026-12-23",
 	"assets": {
 		"darwin-arm64": {
-			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.3/Aster-1.1.3-darwin-arm64.dmg",
-			"sha256": "2f70696bef3a247819acb73d43e23ba444c31e0186728b3166f7762081d60ae3"
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-darwin-arm64.dmg",
+			"sha256": "fe103801a3487d0bd15fb9eaad2ff66e4d6cc21cca09c2fdd674fee087883be3"
+		},
+		"darwin-x64": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-darwin-x64.dmg",
+			"sha256": "9f36a2085b836b30cb75626206219edbc163b99e78fdcec6ba19861c920dffd1"
+		},
+		"linux-arm64-appimage": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-linux-arm64.AppImage",
+			"sha256": "99a1e6866671cf64789445a2d505f3f394d386644f58a9eb9beaa1965b3278e2"
+		},
+		"linux-arm64-deb": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-linux-arm64.deb",
+			"sha256": "0da2f7b3ebeefd9bdaafa1f4900f52700d3b33f500cf54eb96da2360ab597e22"
+		},
+		"linux-arm64-rpm": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-linux-arm64.rpm",
+			"sha256": "aa7752061fd17ab8bc7a458edc82b6ecc93773bc14480a343e551849d25a48b9"
+		},
+		"linux-x64-appimage": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-linux-x64.AppImage",
+			"sha256": "aeff2d27a96b62a071ac9e19e3b5582650c1f0be69e20bad6b642aeef5bbd9d5"
+		},
+		"linux-x64-deb": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-linux-x64.deb",
+			"sha256": "0e023e10cc85eb61d032aa37dddebf539eee7af8a4402da344089b085229f85f"
+		},
+		"linux-x64-rpm": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-linux-x64.rpm",
+			"sha256": "1786d965339a2fcb69e5da52bfbb3c9679491f04db9ab2b2659b2ee5b8581e27"
+		},
+		"win32-arm64": {
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-win32-arm64-setup.exe",
+			"sha256": "27f9ffb799e134f085806a8cc4dbd8276d5334468dbb3d9d3561e31ce2c65e1f"
 		},
 		"win32-x64": {
-			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.3/Aster-1.1.3-win32-x64-setup.exe",
-			"sha256": "f38cede3db709bf11fa9e786d4a03aa80b34826e799e33aa53fba8a65a3348e9"
+			"url": "https://github.com/ArongWang/Asrer/releases/download/v1.1.8/Aster-1.1.8-win32-x64-setup.exe",
+			"sha256": "c60d37d8bd1d4dbeb161cacf914dc10f3278de1d9f1de32d672f7dbacffc5cfc"
 		}
 	},
-	"signature": "bC2sURuRneqZ6gqaXI2fe9DzLgwSTc+sRTHNGf/o2pY0ZASRNTkCAJ5gP+9AlH8eN3vmwCY3g4Jd6/3W18KoAg=="
+	"signature": "EhalK7sVoYs8fzdwxb1ejyFto8EcGmkUkbCKQWlaQRe3OrClPfbJN5uqe1YDU0/992Z0qKk8e7AltefLr78FCw=="
 }
