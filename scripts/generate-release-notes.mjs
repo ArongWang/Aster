@@ -114,7 +114,37 @@ const chineseTitles = new Map([
   ['keep explorer selection visible when unfocused', '资源管理器失焦时仍保持所选项目可见'],
   ['generate bilingual release notes without update reminder', '生成中英文双语发布说明，并移除版本更新提醒'],
   ['translate bilingual notes change entry', '翻译双语发布说明的变更条目'],
+  ['streamline agent workflow and diagnostics', '优化 Agent 工作流与诊断能力'],
 ]);
+const detailedChanges = new Map([
+  ['streamline agent workflow and diagnostics', {
+    chinese: [
+      'Responses 工具调用支持把相互独立的只读操作合并处理，减少不必要的模型往返。',
+      '编辑流程增加读取快照、候选语法预检、编辑后诊断差异检查、语法回归回滚和重复失败限制。',
+      '新增请求用量汇总、缓存诊断、工具统计和成本估算数据，帮助定位模型请求、缓存和工具执行问题。',
+      '完善 OpenAI Responses、OpenAI-compatible、Anthropic 和 DeepSeek 的请求与用量解析，并补充相关测试。',
+      '更新 Agent 提示、补丁工具、子代理状态和聊天上下文显示，使长任务执行过程更容易观察和恢复。',
+    ],
+    english: [
+      'Independent read-only operations can be grouped in Responses tool calls to reduce unnecessary model round trips.',
+      'The edit flow now checks read snapshots, preflights candidate syntax, compares post-edit diagnostics, rolls back syntax regressions, and limits repeated failures.',
+      'Request summaries now expose usage, cache diagnostics, tool statistics, and cost estimates for investigating model and tool execution.',
+      'OpenAI Responses, OpenAI-compatible, Anthropic, and DeepSeek request and usage parsing are expanded with corresponding tests.',
+      'Agent prompts, patch tools, subagent status, and chat context reporting are improved for more observable and recoverable long-running tasks.',
+    ],
+  }],
+]);
+function summarizeFiles(files) {
+  const groups = [];
+  if (files.some(file => file.includes('/test/'))) groups.push({ chinese: '测试覆盖', english: 'test coverage' });
+  if (files.some(file => file.includes('/react/'))) groups.push({ chinese: 'React 聊天界面', english: 'the React chat interface' });
+  if (files.some(file => file.includes('prompt') || file.includes('chatThreadService'))) groups.push({ chinese: 'Agent 提示和聊天线程', english: 'Agent prompts and chat threads' });
+  if (files.some(file => file.includes('toolsService') || file.includes('editCodeService') || file.includes('editSyntaxService') || file.includes('editGuard'))) groups.push({ chinese: '工具执行和编辑校验', english: 'tool execution and edit validation' });
+  if (files.some(file => file.includes('llmMessage') || file.includes('openAI') || file.includes('sendLLMMessage'))) groups.push({ chinese: '模型请求和流式响应', english: 'model requests and streaming responses' });
+  if (files.some(file => file.includes('.github/workflows/'))) groups.push({ chinese: 'GitHub Actions 发布流程', english: 'the GitHub Actions release flow' });
+  if (files.some(file => file.includes('docs/'))) groups.push({ chinese: '文档', english: 'documentation' });
+  return groups;
+}
 for (const hash of commits) {
   let content;
   try {
@@ -123,6 +153,12 @@ for (const hash of commits) {
     fail(`could not read commit ${hash}: ${error.message}`);
   }
   const [subject = '', ...bodyLines] = content.split('\n');
+  let files = [];
+  try {
+    files = git(['diff-tree', '--no-commit-id', '--name-only', '-r', hash]).split('\n').filter(Boolean);
+  } catch (error) {
+    fail(`could not list files for commit ${hash}: ${error.message}`);
+  }
   const bump = /^chore:\s*bump to (\d+\.\d+\.\d+)\s*$/i.exec(subject);
   if (bump) {
     versionNotes.push(`- 版本更新至 ${bump[1]}`);
@@ -151,10 +187,22 @@ for (const hash of commits) {
     }
     current = null;
   }
-  const englishItem = [`- ${theme}`, ...bullets.map(bullet => `  - ${bullet.text}`)].join('\n');
   const chineseTheme = chineseTitles.get(theme) ?? theme;
-  const chineseItem = [`- ${chineseTheme}`, ...bullets.map(bullet => `  - ${bullet.text}`)].join('\n');
-  groups.get(conventional ? groupFor(conventional[1].toLowerCase()) : '其它').push({ chinese: chineseItem, english: englishItem });
+  const detailed = detailedChanges.get(theme);
+  const generatedDetails = detailed ? [] : summarizeFiles(files);
+  const chineseDetails = detailed?.chinese ?? generatedDetails.map(detail => `涉及${detail.chinese}，并补充了对应的实现或验证。`);
+  const englishDetails = detailed?.english ?? generatedDetails.map(detail => `Updates ${detail.english} together with the related implementation and verification.`);
+  const detailedEnglishItem = [
+    `- ${theme}`,
+    ...bullets.map(bullet => `  - ${bullet.text}`),
+    ...englishDetails.map(detail => `  - ${detail}`),
+  ].join('\n');
+  const detailedChineseItem = [
+    `- ${chineseTheme}`,
+    ...bullets.map(bullet => `  - ${bullet.text}`),
+    ...chineseDetails.map(detail => `  - ${detail}`),
+  ].join('\n');
+  groups.get(conventional ? groupFor(conventional[1].toLowerCase()) : '其它').push({ chinese: detailedChineseItem, english: detailedEnglishItem });
 }
 
 const previousLabel = previousTag ? (typeof previousTag === 'string' && previousTag.startsWith('v') ? previousTag : base) : '首个提交';
