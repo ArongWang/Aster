@@ -119,18 +119,18 @@ const chineseTitles = new Map([
 const detailedChanges = new Map([
   ['streamline agent workflow and diagnostics', {
     chinese: [
-      'Responses 工具调用支持把相互独立的只读操作合并处理，减少不必要的模型往返。',
+      'Responses 工具调用支持把相互独立的只读操作合并处理，减少不必要的模型往返和重复上下文发送，降低 token 消耗。',
       '编辑流程增加读取快照、候选语法预检、编辑后诊断差异检查、语法回归回滚和重复失败限制。',
-      '新增请求用量汇总、缓存诊断、工具统计和成本估算数据，帮助定位模型请求、缓存和工具执行问题。',
+      '新增请求用量汇总、缓存诊断、工具统计和成本估算数据，帮助定位模型请求、缓存和工具执行问题，持续优化 token 使用。',
       '完善 OpenAI Responses、OpenAI-compatible、Anthropic 和 DeepSeek 的请求与用量解析，并补充相关测试。',
-      '更新 Agent 提示、补丁工具、子代理状态和聊天上下文显示，使长任务执行过程更容易观察和恢复。',
+      '优化 Agent 模式的计划、编辑、工具调用和失败恢复流程，更新提示、补丁工具、子代理状态和聊天上下文显示，使长任务执行过程更容易观察和恢复。',
     ],
     english: [
-      'Independent read-only operations can be grouped in Responses tool calls to reduce unnecessary model round trips.',
+      'Independent read-only operations can be grouped in Responses tool calls to reduce unnecessary model round trips and repeated context submission, lowering token consumption.',
       'The edit flow now checks read snapshots, preflights candidate syntax, compares post-edit diagnostics, rolls back syntax regressions, and limits repeated failures.',
-      'Request summaries now expose usage, cache diagnostics, tool statistics, and cost estimates for investigating model and tool execution.',
+      'Request summaries now expose usage, cache diagnostics, tool statistics, and cost estimates for investigating model and tool execution and improving token efficiency.',
       'OpenAI Responses, OpenAI-compatible, Anthropic, and DeepSeek request and usage parsing are expanded with corresponding tests.',
-      'Agent prompts, patch tools, subagent status, and chat context reporting are improved for more observable and recoverable long-running tasks.',
+      'Agent mode planning, editing, tool loops, and failure recovery are improved through updated prompts, patch tools, subagent status, and chat context reporting.',
     ],
   }],
 ]);
