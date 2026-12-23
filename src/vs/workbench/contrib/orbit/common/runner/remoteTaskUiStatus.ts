@@ -204,7 +204,7 @@ export function remoteTaskUiPhaseStatusLabel(phase: RemoteTaskUiPhase): string {
 		case 'connecting': return 'Connecting to runner';
 		case 'reconnecting': return 'Reconnecting to runner';
 		case 'provisioning': return 'Setting up workspace';
-		case 'running': return 'Planning next moves';
+		case 'running': return 'Working';
 		case 'awaiting': return 'Awaiting approval';
 		case 'failed': return 'Failed';
 		case 'done': return 'Done';
@@ -325,7 +325,7 @@ export function remoteChatStatusLineLabel(input: RemoteChatStatusLineInput): str
 	if (!isRemoteChatWaitingForResponse(input.tipMessages)) {
 		return null;
 	}
-	return 'Planning next moves';
+	return remoteTaskUiPhaseStatusLabel(input.phase);
 }
 
 /**

@@ -126,6 +126,35 @@ suite('OpenAI-compatible chat chunk consumption', () => {
 		})
 	})
 
+	test('reads DeepSeek cache usage from the documented hit-token field as a fallback', () => {
+		const state = createOpenAICompatibleChatStreamState()
+		applyOpenAICompatibleChatChunk(state, {
+			choices: [],
+			usage: {
+				prompt_tokens: 32,
+				completion_tokens: 4,
+				total_tokens: 36,
+				prompt_cache_hit_tokens: 24,
+				prompt_cache_miss_tokens: 8,
+			},
+		})
+		assert.strictEqual(state.usage?.cacheReadTokens, 24)
+
+		const nestedUsage = createOpenAICompatibleChatStreamState()
+		applyOpenAICompatibleChatChunk(nestedUsage, {
+			choices: [],
+			usage: {
+				prompt_tokens: 32,
+				completion_tokens: 4,
+				total_tokens: 36,
+				prompt_tokens_details: { cached_tokens: 24 },
+				prompt_cache_hit_tokens: 24,
+				prompt_cache_miss_tokens: 8,
+			},
+		})
+		assert.strictEqual(nestedUsage.usage?.cacheReadTokens, 24)
+	})
+
 	test('keeps reasoning out of the body text', () => {
 		const state = createOpenAICompatibleChatStreamState()
 		applyOpenAICompatibleChatChunk(state, { choices: [{ delta: { reasoning_content: 'thinking…' } }] })

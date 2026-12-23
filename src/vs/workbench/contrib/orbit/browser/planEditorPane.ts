@@ -175,6 +175,7 @@ export class PlanEditorPane extends EditorPane {
 			await this.chatThreadService.addUserMessageAndStreamResponse({
 				userMessage: displayContent,
 				llmInstructions: llmContent,
+				planBuild: true,
 				threadId: thread.id
 			});
 			// Match buildPlanFromThread: clear the ephemeral plan draft now that the

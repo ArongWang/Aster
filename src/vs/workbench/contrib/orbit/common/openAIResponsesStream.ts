@@ -450,12 +450,20 @@ export const applyOpenAIResponsesEvent = (
 		case 'response.completed':
 		case 'response.done': {
 			const usage = event.response?.usage
-			if (usage && !state.usage) {
+			const cacheDiagnostics = event.response?.prompt_cache_diagnostics
+			if ((usage || event.response?.id || cacheDiagnostics) && !state.usage) {
 				state.usage = {
-					promptTokens: usage.input_tokens,
-					completionTokens: usage.output_tokens,
-					totalTokens: usage.total_tokens,
-					cacheReadTokens: usage.input_tokens_details?.cached_tokens,
+					promptTokens: usage?.input_tokens,
+					completionTokens: usage?.output_tokens,
+					totalTokens: usage?.total_tokens,
+					cacheReadTokens: usage?.input_tokens_details?.cached_tokens,
+					...(typeof event.response?.id === 'string' ? { responseId: event.response.id } : {}),
+					...(cacheDiagnostics ? { cacheDiagnostics: {
+						type: cacheDiagnostics.type,
+						reason: cacheDiagnostics.reason,
+						comparisonReusableTokens: cacheDiagnostics.comparison_reusable_tokens,
+						cacheMissedTokens: cacheDiagnostics.cache_missed_tokens,
+					} } : {}),
 				}
 			}
 			if (!state.finished && Array.isArray(event.response?.output)) {

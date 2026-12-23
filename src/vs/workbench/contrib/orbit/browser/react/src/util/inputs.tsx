@@ -1670,7 +1670,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 
 	if (selectedOption === undefined)
 		return null
-	const portalHost = refs.reference.current ? getThemedPortalHost(refs.reference.current) : null;
+	const portalHost = refs.domReference.current ? getThemedPortalHost(refs.domReference.current) : null;
 
 	return (
 		<>

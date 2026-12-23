@@ -194,6 +194,7 @@ export async function buildPlanFromThread(deps: {
 	await deps.chatThreadService.addUserMessageAndStreamResponse({
 		userMessage: displayContent,
 		llmInstructions: llmContent,
+		planBuild: true,
 		threadId: deps.threadId,
 	});
 }

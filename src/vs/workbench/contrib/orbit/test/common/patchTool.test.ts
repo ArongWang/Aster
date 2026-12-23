@@ -7,8 +7,10 @@ import * as assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import {
 	applyPatchToContent,
+	assertPatchSnapshotVersion,
 	normalizePatchEdits,
 	PATCH_MAX_EDITS,
+	replacementOffsets,
 } from '../../common/patchToolHelpers.js';
 
 const single = (oldString: string, newString: string, replaceAll = false) => ({ oldString, newString, replaceAll });
@@ -53,6 +55,18 @@ suite('PatchToolHelpers', () => {
 	});
 
 	suite('applyPatchToContent', () => {
+		test('maps CRLF StrReplace anchors to actual buffer offsets between adjacent routes', () => {
+			const content = 'routeA { title: "A" }\r\nrouteB {\r\n  title: "B"\r\n}\r\n'
+			const { offsets, length } = replacementOffsets(content, 'routeB {\n  title: "B"\n}', '\r\n', false)
+			assert.strictEqual(content.slice(offsets[0], offsets[0] + length), 'routeB {\r\n  title: "B"\r\n}')
+			assert.throws(() => replacementOffsets(content, 'title:', '\r\n', false), /not unique/)
+		})
+
+		test('rejects a patch when the editor snapshot version changed', () => {
+			assert.doesNotThrow(() => assertPatchSnapshotVersion(7, 7))
+			assert.throws(() => assertPatchSnapshotVersion(7, 8), /file changed after its snapshot was read/)
+		})
+
 		test('applies several edits to one snapshot in order', () => {
 			const content = 'const A = 1\nconst B = 2\nconst C = 3\n';
 			const out = applyPatchToContent(content, [

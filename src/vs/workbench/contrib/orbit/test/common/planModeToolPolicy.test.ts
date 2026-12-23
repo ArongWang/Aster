@@ -4,9 +4,12 @@
  *--------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { availableTools, isLLMHiddenBuiltinToolName, llmVisibleBuiltinToolNames } from '../../common/prompt/prompts.js';
 
 suite('PlanModeToolPolicy', () => {
+	ensureNoDisposablesAreLeakedInTestSuite();
+
 	test('agent mode exposes ApplyPatch alongside StrReplace and Write', () => {
 		const tools = availableTools('agent', undefined) ?? [];
 		const names = tools.map(t => t.name);
@@ -31,6 +34,7 @@ suite('PlanModeToolPolicy', () => {
 		// Plan authoring + research tools ARE available.
 		assert.ok(names.includes('task'));
 		assert.ok(names.includes('create_plan'));
+		assert.ok(!names.includes('TodoWrite'));
 		assert.ok(names.includes('read_plan'));
 		assert.ok(names.includes('CodebaseSearch'));
 		// File-editing tools are NOT available — the agent must use create_plan to

@@ -15,7 +15,7 @@ import { IMCPService } from '../common/mcpService.js';
 import { SubAgentDefinition, getEffectiveDisallowedTools } from '../common/subAgentRegistry.js';
 import { AnthropicReasoning, RawToolCallObj } from '../common/sendLLMMessageTypes.js';
 import { ChatMessage } from '../common/chatThreadServiceTypes.js';
-import { isMCPToolReadOnly, resolveBuiltinToolName } from '../common/prompt/prompts.js';
+import { builtinToolNamesForMode, isMCPToolReadOnly, resolveBuiltinToolName } from '../common/prompt/prompts.js';
 import { RawMCPToolCall } from '../common/mcpServiceTypes.js';
 import { IConvertToLLMMessageService } from './convertToLLMMessageService.js';
 import { IVoidNativeNotificationService } from './nativeNotificationService.js';
@@ -23,6 +23,7 @@ import { withTimeout } from '../common/asyncUtils.js';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { getPathAccessApprovalReason } from '../common/agentToolSecurity.js';
 import { getModelCapabilities } from '../common/modelCapabilities.js';
+import { EditFailure } from '../common/editGuard.js';
 import { computeInputBudgetChars } from '../common/toolOutputBudget.js';
 import { IChatThreadService } from './chatThreadService.js';
 
@@ -441,7 +442,7 @@ export class SubAgentService extends Disposable implements ISubAgentService {
 				}
 
 				// Permission check
-				if (builtinName && (disallowedTools as string[]).includes(builtinName)) {
+				if (builtinName && (!builtinToolNamesForMode('agent')?.includes(builtinName) || disallowedTools.includes(builtinName))) {
 					this._onProgress.fire({ toolId, activity: `Blocked: ${toolName}` });
 					appendChatMessage({ role: 'tool', type: 'tool_error', name: toolName, params: {} as any, result: `Tool '${toolName}' is not allowed for the ${agent.agentType} agent (${agent.permissionMode ?? 'custom'} mode).`, content: `Tool '${toolName}' is not allowed for the ${agent.agentType} agent.`, id: callId, rawParams: toolCall.rawParams, mcpServerName: undefined });
 					continue;
@@ -568,6 +569,9 @@ export class SubAgentService extends Disposable implements ISubAgentService {
 					this._throwIfCancelled(activeRun);
 					resultStr = `Tool error: ${e instanceof Error ? e.message : String(e)}`;
 					appendChatMessage({ role: 'tool', type: 'tool_error', name: toolName, params: toolCall.rawParams as any, result: resultStr, content: resultStr, id: callId, rawParams: toolCall.rawParams, mcpServerName: undefined });
+					if (e instanceof EditFailure && e.kind === 'conflict') {
+						throw new SubAgentFailedError(resultStr, Date.now() - startTime, toolUseCount);
+					}
 				}
 			}
 		}

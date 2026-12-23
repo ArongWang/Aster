@@ -20,6 +20,7 @@ export const sendLLMMessage = async ({
 	settingsOfProvider,
 	modelSelection,
 	modelSelectionOptions,
+	responsesCacheComparisonId,
 	overridesOfModel,
 	chatMode,
 	separateSystemMessage,
@@ -166,7 +167,7 @@ export const sendLLMMessage = async ({
 		}
 		const { sendFIM, sendChat } = implementation
 		if (messagesType === 'chatMessages') {
-			await sendChat({ messages: messages_, onText, onFinalMessage, onError, settingsOfProvider, modelSelectionOptions, overridesOfModel, modelName, _setAborter, providerName, separateSystemMessage, chatMode, mcpTools, toolPolicy })
+			await sendChat({ messages: messages_, onText, onFinalMessage, onError, settingsOfProvider, modelSelectionOptions, responsesCacheComparisonId, overridesOfModel, modelName, _setAborter, providerName, separateSystemMessage, chatMode, mcpTools, toolPolicy })
 			return
 		}
 		if (messagesType === 'FIMMessage') {

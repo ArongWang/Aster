@@ -96,6 +96,9 @@ export type OpenAICompatibleUsage = {
 	completion_tokens?: number
 	total_tokens?: number
 	prompt_tokens_details?: { cached_tokens?: number } | null
+	/** DeepSeek exposes these alongside the OpenAI-compatible prompt_tokens_details field. */
+	prompt_cache_hit_tokens?: number
+	prompt_cache_miss_tokens?: number
 }
 
 export type OpenAICompatibleChatChunk = {
@@ -206,7 +209,7 @@ export const openAICompatibleUsageToLLMUsage = (usage: OpenAICompatibleUsage | n
 		promptTokens: usage.prompt_tokens,
 		completionTokens: usage.completion_tokens,
 		totalTokens: usage.total_tokens,
-		cacheReadTokens: usage.prompt_tokens_details?.cached_tokens,
+		cacheReadTokens: usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens,
 	}
 }
 

@@ -9,8 +9,7 @@ import { IDirectoryStrService } from '../directoryStrService.js';
 import { StagingSelectionItem } from '../chatThreadServiceTypes.js';
 import { os } from '../helpers/systemInfo.js';
 import { JsonToolSchema, RawToolParamsObj, ToolPolicy } from '../sendLLMMessageTypes.js';
-import { READ_ONLY_BUILTIN_TOOL_NAMES } from '../toolsServiceTypes.js';
-import { BuiltinToolCallParams, BuiltinToolName, BuiltinToolResultType, ToolName } from '../toolsServiceTypes.js';
+import { READ_ONLY_BUILTIN_TOOL_NAMES, BuiltinToolCallParams, BuiltinToolName, BuiltinToolResultType, ToolName } from '../toolsServiceTypes.js';
 import { ChatMode } from '../orbitSettingsTypes.js';
 import { listSubAgents } from '../subAgentRegistry.js';
 import { listSkills, getSkill } from '../skillRegistry.js';
@@ -321,13 +320,9 @@ export const builtinTools: {
 If the User provides a path to a file assume that path is valid. It is okay to read a file that does not exist; an error will be returned.
 
 Usage:
-- Before editing an existing file, read the complete file when practical. If it is too large for one call, read sequential ranges and confirm that every range relevant to the requested changes has been covered before the first edit.
-- Check the returned line range and every truncation note. A partial page, a clipped long line, or a character-limited result is NOT a complete read; continue reading the omitted content first.
-- Do not start editing after reading only one relevant section when other requested changes may exist elsewhere in the same file.
-- You can optionally specify a line offset and limit (especially handy for long files). When you leave them out, the whole file is requested, subject to output limits that scale with the model context budget.
-- Reading a large file may return more lines when the model context window is large. Do not assume a fixed page size; always check the reported line range.
-- Lines in the output are numbered starting at 1, using following format: LINE_NUMBER|LINE_CONTENT
-- For a change with known integration points, read the target file and the relevant related files together when practical. Use search results to pick files; avoid speculative bulk reads.
+- Read the target range and enough surrounding code to understand the change. Reuse current results. Read more only when relevant context is missing or stale.
+- Use offset and limit for large files. Check line numbers and truncation notes for gaps in the affected region. Skip unrelated pages.
+- Lines are numbered starting at 1 as LINE_NUMBER|LINE_CONTENT. Omit the numbers from edit anchors.
 - If you read a file that exists but has empty contents you will receive 'File is empty.'
 
 Image Support:
@@ -338,15 +333,15 @@ PDF Support:
 - PDF files are converted into text content automatically (subject to the same character limits as other files).`,
 		params: {
 			path: { description: 'The absolute path to the file.' },
-			offset: { description: 'Optional. The line number to start reading from. Positive values are 1-indexed from the start of the file. Negative values count backwards from the end (e.g. -1 is the last line). Only provide if the file is too large to read at once.' },
-			limit: { description: 'Optional. The number of lines to read. Only provide if the file is too large to read at once. Defaults to as many lines as the model context budget allows (2000-10000 lines).' },
+			offset: { description: 'Optional. The line number to start reading from. Positive values are 1-indexed from the start of the file. Negative values count backwards from the end (e.g. -1 is the last line). Use for focused reads.' },
+			limit: { description: 'Optional. The number of lines to read. Use for focused reads. Defaults to as many lines as the model context budget allows (2000-10000 lines).' },
 		},
 		inputSchema: {
 			type: 'object',
 			properties: {
 				path: { type: 'string', description: 'The absolute path to the file.' },
-				offset: { type: 'integer', description: 'Optional. The line number to start reading from. Positive values are 1-indexed from the start of the file. Negative values count backwards from the end (e.g. -1 is the last line). Only provide if the file is too large to read at once.' },
-				limit: { type: 'integer', description: 'Optional. The number of lines to read. Only provide if the file is too large to read at once. Defaults to as many lines as the model context budget allows (2000-10000 lines).' },
+				offset: { type: 'integer', description: 'Optional. The line number to start reading from. Positive values are 1-indexed from the start of the file. Negative values count backwards from the end (e.g. -1 is the last line). Use for focused reads.' },
+				limit: { type: 'integer', description: 'Optional. The number of lines to read. Use for focused reads. Defaults to as many lines as the model context budget allows (2000-10000 lines).' },
 			},
 			required: ['path'],
 		},
@@ -569,8 +564,8 @@ Find usages of "useState" with 2 lines of context:
 - If a file path is provided, returns diagnostics for that file only
 - If a directory path is provided, returns diagnostics for all files within that directory
 - If no path is provided, returns diagnostics for all files in the workspace
-- This tool can return linter errors that were already present before your edits, so avoid calling it with a very wide scope of files
-- NEVER call this tool on a file unless you've edited it or are about to edit it`,
+- Edit tools already return diagnostics for the changed file. Call this only if those diagnostics are missing or have become stale.
+- Limit explicit checks to relevant files.`,
 		params: {
 			...uriParam('file'),
 		},
@@ -585,14 +580,12 @@ Find usages of "useState" with 2 lines of context:
 		description: `Performs exact string replacements in files.
 
 Before editing:
-- Read the current target file and identify all requested change locations before the first edit.
-- For more than one change in the same file, prefer a single \`ApplyPatch\` call: it applies all edits to one snapshot and writes once, so a failed edit cannot leave a half-applied file. If you do use several StrReplace calls, they must follow the complete plan; do not edit one region while still discovering the remaining changes.
-- Use exact text copied from the current file, including indentation and surrounding context.
+- Prefer StrReplace for a single small edit. Copy a unique anchor from the current Read result, including indentation.
+- For multiple edits in one file, prefer a single \`ApplyPatch\` call.
 
 On failure:
-- Do not keep guessing with progressively smaller snippets.
-- Do not rewrite the entire file with Write as an automatic fallback.
-- Read the current file and the relevant surrounding section again, update the plan if needed, then retry using the current content.
+- Refresh only the affected lines if the anchor is missing or stale. Retry once with a corrected anchor.
+- Do not keep guessing with progressively smaller snippets. Do not rewrite the entire file with Write as an automatic fallback.
 
 Usage:
 - When editing text, ensure you preserve the exact indentation (tabs/spaces) as it appears before.
@@ -641,13 +634,13 @@ Use this instead of several StrReplace calls when one file needs more than one c
 - Prefer this for a plan that touches several regions of the same file, or for changes that add/remove lines and shift the text below.
 
 Before using this tool:
-- Read the complete file and identify every change location first.
+- Read all affected regions and understand their dependencies first. Reuse current Read results.
 - Give each edit enough surrounding context to be unique. An ambiguous anchor rejects the whole call.
 - The file must already exist; use Write to create a new file.
 
 On failure:
 - Do not rewrite the whole file with Write as a fallback.
-- Re-read the file, then retry with anchors taken from the current content.`,
+- Refresh only missing or changed regions. Retry once with corrected anchors from the current content.`,
 		params: {
 			path: { description: 'The absolute path to the existing file to modify' },
 			edits: { description: `JSON array of edits: [{"old_string": "...", "new_string": "...", "replace_all": false}, ...]. Maximum ${PATCH_MAX_EDITS} edits. Each old_string must match exactly once unless replace_all is true.` },
@@ -798,144 +791,15 @@ Incremental reads: pass since_last_read: true to receive only the output produce
 
 	TodoWrite: {
 		name: 'TodoWrite',
-		description: `Use this tool to create and manage a structured task list for your current coding session. This helps track progress, organize complex tasks, and demonstrate thoroughness.
-
-Note: Other than when first creating todos, don't tell the user you're updating todos, just do it.
-
-**IMPORTANT FORMAT REQUIREMENT:** The \`todos\` parameter must be a JSON array string, NOT XML. Do NOT use <todo> or <todos> XML tags inside the todos parameter. Use the exact JSON format shown in the example below.
-
-### When to Use This Tool
-
-Use proactively for:
-1. Complex multi-step tasks (3+ distinct steps)
-2. Non-trivial tasks requiring careful planning
-3. User explicitly requests todo list
-4. User provides multiple tasks (numbered/comma-separated)
-5. After receiving new instructions - capture requirements as todos (use merge=true to add new ones without dropping existing todos)
-6. After completing tasks - mark complete with merge=true and add follow-ups
-7. When starting new tasks - mark as in_progress (ideally only one at a time)
-
-### When NOT to Use
-
-Skip for:
-1. Single, straightforward tasks
-2. Trivial tasks with no organizational benefit
-3. Tasks completable in < 3 trivial steps
-4. Purely conversational/informational requests
-5. Don't add a task to test the change unless asked, or you'll overfocus on testing
-
-### Examples
-
-<example>
-  User: Add dark mode toggle to settings
-  Assistant:
-    - *Creates todo list:*
-      1. Add state management [in_progress]
-      2. Implement styles
-      3. Create toggle component
-      4. Update components
-    - [Immediately begins working on todo 1 in the same tool call batch]
-<reasoning>
-  Multi-step feature with dependencies.
-</reasoning>
-</example>
-
-<example>
-  User: Rename getCwd to getCurrentWorkingDirectory across my project
-  Assistant: *Searches codebase, finds 15 instances across 8 files*
-  *Creates todo list with specific items for each file that needs updating*
-
-<reasoning>
-  Complex refactoring requiring systematic tracking across multiple files.
-</reasoning>
-</example>
-
-<example>
-  User: Implement user registration, product catalog, shopping cart, checkout flow.
-  Assistant: *Creates todo list breaking down each feature into specific tasks*
-
-<reasoning>
-  Multiple complex features provided as list requiring organized task management.
-</reasoning>
-</example>
-
-<example>
-  User: Optimize my React app - it's rendering slowly.
-  Assistant: *Analyzes codebase, identifies issues*
-  *Creates todo list: 1) Memoization, 2) Virtualization, 3) Image optimization, 4) Fix state loops, 5) Code splitting*
-
-<reasoning>
-  Performance optimization requires multiple steps across different components.
-</reasoning>
-</example>
-
-### Examples of When NOT to Use the Todo List
-
-<example>
-  User: What does git status do?
-  Assistant: Shows current state of working directory and staging area...
-
-<reasoning>
-  Informational request with no coding task to complete.
-</reasoning>
-</example>
-
-<example>
-  User: Add comment to calculateTotal function.
-  Assistant: *Uses edit tool to add comment*
-
-<reasoning>
-  Single straightforward task in one location.
-</reasoning>
-</example>
-
-<example>
-  User: Run npm install for me.
-  Assistant: *Executes npm install* Command completed successfully...
-
-<reasoning>
-  Single command execution with immediate results.
-</reasoning>
-</example>
-
-### Task States and Management
-
-1. **Task States:**
-  - pending: Not yet started
-  - in_progress: Currently working on
-  - completed: Finished successfully
-  - cancelled: No longer needed
-
-2. **Task Management:**
-  - Update status in real-time
-  - Mark complete IMMEDIATELY after finishing
-  - Only ONE task in_progress at a time
-  - Complete current tasks before starting new ones
-
-3. **Task Breakdown:**
-  - Create specific, actionable items
-  - Break complex tasks into manageable steps
-  - Use clear, descriptive names
-
-4. **Parallel Todo Writes:**
-  - Prefer creating the first todo as in_progress
-  - Start working on todos by using tool calls in the same tool call batch as the todo write
-  - Batch todo updates with other tool calls for better latency and lower costs to the user
-
-Use this tool when tracking improves progress clarity. Avoid creating todos just to look busy or for work that is already obvious from a single action.`,
+		description: 'Update the status of existing steps in the approved plan. Use the original IDs and merge=true. Do not create, replace, or rename steps.',
 		params: {
-			todos: {
-				description: 'JSON array of todo objects. Each object must have "id" (unique string like "setup-auth"). New todos and replace-mode todos must include "content" (description string). Merge-mode updates may omit unchanged fields and patch by id. Optionally include "status" (pending/in_progress/completed/cancelled), "priority" (high/medium/low), and "activeForm" (present continuous display text for in_progress items). MUST be a JSON array string, NOT XML. Example: [{"id": "setup-auth", "content": "Setup JWT authentication", "status": "in_progress", "priority": "high", "activeForm": "Setting up JWT authentication"}, {"id": "add-login", "content": "Add login endpoint", "status": "pending", "priority": "medium"}]'
-			},
-			merge: {
-				description: 'Whether to merge the todos with the existing todos. If true, todos are patched by id and unchanged properties can be omitted. If false, the new todos replace the entire existing todo list and each item must include content.'
-			}
+			todos: { description: 'JSON array of status updates for existing IDs. Each entry needs an id and a status of pending, in_progress, completed or cancelled.' },
+			merge: { description: 'Set true to preserve the other steps.' },
 		},
-		example: `Creates a task list with two items
-<TodoWrite>
-<todos>[{"id": "setup-auth", "content": "Setup JWT authentication", "status": "in_progress", "priority": "high"}, {"id": "add-login", "content": "Add login endpoint", "status": "pending", "priority": "medium"}]</todos>
-<merge>false</merge>
-</TodoWrite>`
+		example: `<TodoWrite>
+<todos>[{"id": "setup-auth", "status": "in_progress"}]</todos>
+<merge>true</merge>
+</TodoWrite>`,
 	},
 
 	AskQuestion: {
@@ -1007,13 +871,11 @@ TASK ORGANIZATION:
 Use 'todos' for organizing implementation tasks:
 - Each todo should be a clear, specific, and actionable task
 - Each todo needs a unique ID (e.g., "setup-auth") and descriptive content
-- If the plan is simple, provide just a few high-level todos or none at all
+- Include a short ordered list of the major implementation tasks, even for a simple plan.
 
 UPDATING THE PLAN:
-- This tool creates a NEW plan file each time it is called
-- The plan file URI will be returned in the tool result
-- To update an existing plan, read and edit the plan file directly using your file editing tools
-- Do NOT call this tool again to update an existing plan
+- This tool creates or updates the current draft. The user can review it and start execution with Build.
+- When refining a draft, preserve relevant tasks and their IDs.
 
 Additional guidelines:
 - Avoid asking clarifying questions in the plan itself. Ask them before calling this tool. Present these to the user using the AskQuestion tool.
@@ -1361,7 +1223,6 @@ const normalModeToolNames: BuiltinToolName[] = [
 // remain as defense-in-depth even though the tools are absent from this list.
 const planModeToolNames: BuiltinToolName[] = [
 	...readOnlyToolNames,
-	'TodoWrite',
 	'AskQuestion',
 	'task',
 	'create_plan',
@@ -1383,18 +1244,20 @@ const agentModeToolNames: BuiltinToolName[] = [
 	'Write',
 	'Shell',
 	'AwaitShell',
-	'TodoWrite',
 	'AskQuestion',
 	'task',
 	'skill',
 ]
 
-export const availableTools = (chatMode: ChatMode | null, mcpTools: InternalToolInfo[] | undefined, toolPolicy?: ToolPolicy) => {
+export const builtinToolNamesForMode = (chatMode: ChatMode | null, toolPolicy?: ToolPolicy): readonly BuiltinToolName[] | undefined => {
+	if (chatMode === 'normal') return normalModeToolNames
+	if (chatMode === 'plan') return planModeToolNames
+	if (chatMode === 'agent') return toolPolicy?.trackPlanProgress ? [...agentModeToolNames, 'TodoWrite'] : agentModeToolNames
+	return undefined
+}
 
-	const builtinToolNames: BuiltinToolName[] | undefined = chatMode === 'normal' ? normalModeToolNames
-		: chatMode === 'plan' ? planModeToolNames
-			: chatMode === 'agent' ? agentModeToolNames
-				: undefined
+export const availableTools = (chatMode: ChatMode | null, mcpTools: InternalToolInfo[] | undefined, toolPolicy?: ToolPolicy) => {
+	const builtinToolNames = builtinToolNamesForMode(chatMode, toolPolicy)
 
 	const allowedBuiltinNameSet = toolPolicy?.allowedBuiltinTools
 		? new Set(
@@ -1524,7 +1387,7 @@ You have tools at your disposal to solve the coding task. Follow these rules reg
 const maximizeParallelToolCalls = () => {
 	return `\
 <maximize_parallel_tool_calls>
-If you intend to call multiple tools and there are no dependencies between the tool calls, make all of the independent tool calls in parallel. Prioritize calling tools simultaneously whenever the actions can be done in parallel rather than sequentially. For example, when reading 3 files, run 3 tool calls in parallel to read all 3 files into context at the same time. Maximize use of parallel tool calls where possible to increase speed and efficiency. However, if some tool calls depend on previous calls to inform dependent values like the parameters, do NOT call these tools in parallel and instead call them sequentially. Never use placeholders or guess missing parameters in tool calls.
+Batch independent read-only calls such as Grep, Glob and Read in one response when their inputs are known. Wait for results before dependent actions. Run writes and approval-gated operations sequentially. Never guess missing parameters.
 </maximize_parallel_tool_calls>`
 }
 
@@ -1765,33 +1628,15 @@ ${ORBIT_IDE_BROWSER_MCP_INSTRUCTIONS}
 `) : '';
 
 	const changeWorkflow = mode === 'agent' ? (`
-## Read and Plan before the first write
-
-Complete the Read and Plan phases below before the first write operation. Do not interleave exploratory reading with partial edits: read a section, edit it, read the next section, edit that, and so on is not an acceptable workflow.
-
-### Phase 1 — Read and understand
-1. Read the complete target file before editing it. If the file cannot be read in one call, page through sequential ranges until every section that could be affected by the requested changes has been read.
-2. Verify the reported line range of every Read result, and every truncation note. A partial page, a clipped long line, or a character-limited result is NOT a complete read. Continue reading the omitted content before planning edits.
-3. Inspect the relevant callers, types, implementations, configuration files and tests. Use Glob/Grep/CodebaseSearch to find integration points, then Read those files.
-4. Do not start editing after finding only the first relevant section. Keep reading until you understand the full scope of the requested changes.
-
-### Phase 2 — Plan the complete change
-5. Before the first write, form ONE complete plan covering every requested change: affected files, the change per file, dependencies between changes, and how you will verify the result.
-6. For complex or multi-file tasks, record the plan with \`TodoWrite\`. For a small task the plan can stay concise, but it must still be complete before you edit.
-7. If the request is ambiguous, or the code shows materially different implementation choices, ask the user before editing instead of guessing.
-
-### Phase 3 — Implement from the plan
-8. Start editing only after the required reading and planning are done.
-9. You may apply the plan in multiple calls or batches. Every batch must follow the already-established plan. Never use "read one section, edit one section" to discover the remaining changes.
-10. When one file needs more than one change, prefer a single \`ApplyPatch\` call listing all of that file's edits: it validates every edit against one snapshot and writes the file once, so a failed edit cannot leave a half-applied file. Use \`StrReplace\` for a single small edit, and \`Write\` only for a new file or an intended full rewrite.
-11. If implementation reveals an unplanned dependency, conflicting code, or a failed edit, STOP writing. Re-read the current relevant files, update the plan, then continue.
-12. Never rely on stale file content or stale line numbers after a write. Base every follow-up edit on the current file state.
-13. Prefer focused edits that preserve unrelated content. Use whole-file \`Write\` only for a new file or when a full-file rewrite is explicitly intended; never use \`Write\` as the default recovery from a failed local edit.
-
-### Phase 4 — Verify
-14. After all planned changes are done, check the final diff against the plan.
-15. Run targeted lint, tests or type checks appropriate to the changed files. If verification reveals a problem, analyze its scope before making further edits.
-16. State clearly any check you could not run.
+## Match the workflow to the change
+- Answer questions directly when the available context is sufficient. Follow user and workspace requirements.
+- For a clear local change, read the affected code once. As soon as the scope and a unique anchor are clear, use \`StrReplace\` for a single small edit. Skip separate planning, todos and repeated progress summaries.
+- For complex or cross-cutting changes, inspect all affected regions, relevant callers, types and tests. Resolve dependencies internally before editing. Ask only about unresolved choices that materially affect the result.
+- Reuse current tool results. Do not repeat a read, search or check unless something changed or a specific gap remains. If a result is truncated, fetch only missing relevant lines.
+- Prefer one atomic \`ApplyPatch\` for multiple edits in the same file. Preserve unrelated content. Use \`Write\` only for new files or intended full rewrites.
+- Never rely on stale content or line numbers. On a conflict, refresh only the affected context. Correct a failed edit once. If the same failure recurs, stop and report it.
+- Verify once at the appropriate scope. For a simple text change, a confirmed edit and its diagnostics can suffice. For behavior changes, run focused tests or type checks. Report any required checks you could not run.
+- On Shell timeout, continue the same shell_id with AwaitShell and since_last_read=true. Use a meaningful wait. Never start a duplicate command while the original might still be running.
 `) : (`
 1. You MUST use the Read tool at least once before editing.
 `)
@@ -1807,18 +1652,14 @@ General rules:
 5. Do NOT add comments that just narrate what the code does. Avoid obvious, redundant comments like "// Import the module", "// Define the function", "// Increment the counter", "// Return the result", or "// Handle the error". Comments should only explain non-obvious intent, trade-offs, or constraints that the code itself cannot convey. NEVER explain the change you are making in code comments.
 </making_code_changes>`)
 
-	const planModeGuardrails = mode === 'plan'
-		? (`
+	const planModeGuardrails = mode === 'plan' ? (`
 <plan_mode_guardrails>
-- In plan mode, only edit markdown files.
-- If the user is refining the plan, stay in plan mode and keep edits in markdown.
-- If the user explicitly asks you to build, implement, or write the code now, ask them to switch to Agent mode using the mode selector in the chat UI.
-</plan_mode_guardrails>`)
-		: '';
+Research and present the tasks in a single plan for review. Do NOT make any file changes or run commands. To refine the plan, update its draft. Wait for the user to choose Build before implementation.
+</plan_mode_guardrails>`) : '';
 
 	const linterErrors = (`
 <linter_errors>
-After substantive edits, use the read_lint_errors tool to check recently edited files for linter errors. If you've introduced any, fix them if you can easily figure out how. Only fix pre-existing lints if necessary.
+Use diagnostics returned by edit tools. Call read_lint_errors only when necessary diagnostics are missing or stale. Fix newly introduced errors and leave unrelated issues alone.
 </linter_errors>`)
 
 
@@ -1845,11 +1686,16 @@ last_exit_code: 1
 (...terminal output included...)</example>
 </terminal_files_information>`)
 
-	const taskManagement = (`
+	const taskManagement = mode === 'plan' ? (`
 <task_management>
-You have access to the \`TodoWrite\` tool to help you manage and plan tasks. Use this tool whenever you are working on a complex task, and skip it if the task is simple or would only require 1-2 steps.
-
-IMPORTANT: Make sure you don't end your turn before you've completed all todos.
+Use \`create_plan\` to present a short, ordered list of major tasks in its todos field. Do not create a second checklist.
+</task_management>`)
+		: mode !== 'agent' ? '' : toolPolicy?.trackPlanProgress ? (`
+<task_management>
+Execute the approved plan in order. Update only its existing steps with \`TodoWrite\` as work progresses. Reuse their IDs.
+</task_management>`) : (`
+<task_management>
+Carry out the user's request directly. Do not start by presenting a step plan or creating a checklist. Keep sequencing internal and finish the work with focused verification. If the user explicitly requests a plan as the deliverable, answer in prose.
 </task_management>`)
 
 	const askQuestionGuidance = (`
@@ -2071,7 +1917,7 @@ Code chunks that you receive (via tool calls or from user) may include inline li
 	parts.push(linterErrors)
 	parts.push(citingCode)
 	parts.push(terminalFilesInfo)
-	parts.push(taskManagement)
+	if (taskManagement) parts.push(taskManagement)
 	parts.push(askQuestionGuidance)
 	if (allowToolCalling && mcpIntegration) parts.push(mcpIntegration)
 	if (allowToolCalling && browserAutomationHint) parts.push(browserAutomationHint)

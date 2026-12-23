@@ -47,6 +47,7 @@ import { deepClone } from '../../../../base/common/objects.js';
 import { acceptBg, acceptBorder, buttonFontSize, buttonTextColor, rejectBg, rejectBorder } from '../common/helpers/colors.js';
 import { DiffArea, Diff, CtrlKZone, VoidFileSnapshot, DiffAreaSnapshotEntry, diffAreaSnapshotKeys, DiffZone, TrackingZone, ComputedDiff } from '../common/editCodeServiceTypes.js';
 import { IConvertToLLMMessageService } from './convertToLLMMessageService.js';
+import { assertPatchSnapshotVersion, replacementOffsets } from '../common/patchToolHelpers.js';
 // import { isMacintosh } from '../../../../base/common/platform.js';
 // import { VOID_OPEN_SETTINGS_ACTION_ID } from './voidSettingsPane.js';
 
@@ -1320,7 +1321,12 @@ class EditCodeService extends Disposable implements IEditCodeService {
 	}
 
 
-	public async instantlyApplyStrReplace({ uri, oldString, newString, replaceAll }: { uri: URI, oldString: string, newString: string, replaceAll: boolean }) {
+	public async instantlyApplyStrReplace({ uri, oldString, newString, replaceAll, expectedVersionId }: { uri: URI, oldString: string, newString: string, replaceAll: boolean, expectedVersionId?: number }) {
+		if (expectedVersionId !== undefined) {
+			const { model } = this._voidModelService.getModel(uri)
+			if (!model) throw new Error('StrReplace: file was closed. Nothing written.')
+			assertPatchSnapshotVersion(expectedVersionId, model.getVersionId())
+		}
 		const res = this._startStreamingDiffZone({
 			uri,
 			streamRequestIdRef: { current: null },
@@ -1358,6 +1364,11 @@ class EditCodeService extends Disposable implements IEditCodeService {
 		}
 
 		try {
+			if (expectedVersionId !== undefined) {
+				const { model } = this._voidModelService.getModel(uri)
+				if (!model) throw new Error('StrReplace: file was closed. Nothing written.')
+				assertPatchSnapshotVersion(expectedVersionId, model.getVersionId())
+			}
 			this._applyStrReplace(uri, oldString, newString, replaceAll)
 		}
 		catch (e) {
@@ -1368,20 +1379,13 @@ class EditCodeService extends Disposable implements IEditCodeService {
 		await onDone()
 	}
 
-	public async instantlyWriteFile({ uri, contents }: { uri: URI, contents: string }) {
-		await this.instantlyRewriteFile({ uri, newContent: contents })
-	}
-
-	private _findAllOccurrences(content: string, searchString: string): number[] {
-		const indices: number[] = []
-		let searchFrom = 0
-		while (searchFrom <= content.length) {
-			const idx = content.indexOf(searchString, searchFrom)
-			if (idx === -1) break
-			indices.push(idx)
-			searchFrom = idx + searchString.length
+	public async instantlyWriteFile({ uri, contents, expectedVersionId }: { uri: URI, contents: string, expectedVersionId?: number }) {
+		if (expectedVersionId !== undefined) {
+			const { model } = this._voidModelService.getModel(uri)
+			if (!model) throw new Error(`ApplyPatch: file is no longer open: ${uri.fsPath}. Re-read it and retry.`)
+			assertPatchSnapshotVersion(expectedVersionId, model.getVersionId())
 		}
-		return indices
+		await this.instantlyRewriteFile({ uri, newContent: contents })
 	}
 
 	private _applyStrReplace(uri: URI, oldString: string, newString: string, replaceAll: boolean): void {
@@ -1396,40 +1400,17 @@ class EditCodeService extends Disposable implements IEditCodeService {
 			throw new Error('StrReplace: old_string and new_string are identical — nothing to change.')
 		}
 
-		const content = model.getValue(EndOfLinePreference.LF)
-		let searchString = oldString
-		let replacement = newString
-		let indices = this._findAllOccurrences(content, searchString)
-
-		// LLM may send CRLF while the model buffer is LF-normalized. When we fall back
-		// to the LF-normalized search string, normalize the replacement too so we don't
-		// inject lone CRLF sequences into an otherwise LF buffer (mixed EOLs break
-		// subsequent StrReplace matches against the LF-normalized model text).
-		if (indices.length === 0 && oldString.includes('\r\n')) {
-			searchString = oldString.replace(/\r\n/g, '\n')
-			replacement = newString.replace(/\r\n/g, '\n')
-			indices = this._findAllOccurrences(content, searchString)
-		}
-
-		if (indices.length === 0) {
-			throw new Error(`StrReplace: old_string not found in ${uri.fsPath}`)
-		}
-		if (!replaceAll && indices.length > 1) {
-			throw new Error(`StrReplace: old_string is not unique in ${uri.fsPath}. Either provide a larger string with more surrounding context to make it unique or use replace_all=true.`)
-		}
-
-		const toReplace = replaceAll ? indices : [indices[0]!]
-		const sorted = [...toReplace].sort((a, b) => b - a)
-		for (const startOffset of sorted) {
+		const { offsets, length } = replacementOffsets(model.getValue(), oldString, model.getEOL(), replaceAll)
+		for (const startOffset of offsets) {
 			const startPos = model.getPositionAt(startOffset)
-			const endPos = model.getPositionAt(startOffset + searchString.length)
+			const endPos = model.getPositionAt(startOffset + length)
 			const range: IRange = {
 				startLineNumber: startPos.lineNumber,
 				startColumn: startPos.column,
 				endLineNumber: endPos.lineNumber,
 				endColumn: endPos.column,
 			}
-			this._writeURIText(uri, replacement, range, { shouldRealignDiffAreas: true })
+			this._writeURIText(uri, newString, range, { shouldRealignDiffAreas: true })
 		}
 	}
 

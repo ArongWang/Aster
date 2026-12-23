@@ -48,10 +48,9 @@ export const StreamingMessagePane = React.memo(({
 		: (toolCallSoFar ? [toolCallSoFar] : []);
 
 	const streamingToolsToRender = rawStreamingTools.filter(isRenderableStreamingTool);
-	const toolIsGenerating = streamingToolsToRender.some(tool => !tool.isDone);
 	const hasVisibleStreamingContent = !!(displayContentSoFar || reasoningSoFar);
-	const isAwaitingUserAction = isRunning === 'awaiting_user';
-	const isWaitingForAIResponse = !!isRunning && !hasVisibleStreamingContent && !toolIsGenerating && !isAwaitingUserAction;
+	const isWaitingForAIResponse = (isRunning === 'LLM' || isRunning === 'idle')
+		&& !hasVisibleStreamingContent && streamingToolsToRender.length === 0;
 
 	const currStreamingMessageHTML = (reasoningSoFar || displayContentSoFar) ?
 		<div className={`orbit-card-enter${shouldAddGapForStreaming ? ' mt-2' : ''}`}>
@@ -105,7 +104,7 @@ export const StreamingMessagePane = React.memo(({
 		<>
 			{currStreamingMessageHTML}
 			{generatingTools}
-			{isWaitingForAIResponse ? <AgentStatusLine label="Planning next moves" /> : null}
+			{isWaitingForAIResponse ? <AgentStatusLine label="Working" /> : null}
 			{latestError === undefined ? null :
 				<div className='px-2 my-1.5 min-w-0'>
 					<ErrorDisplay

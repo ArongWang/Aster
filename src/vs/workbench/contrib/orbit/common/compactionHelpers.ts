@@ -30,6 +30,18 @@ export interface CompactionBoundaryParams {
 	sizeThresholdChars?: number;
 }
 
+export type CompactionEconomics = { estimatedSummaryTokens: number; estimatedSummaryRequestTokens: number; estimatedTokensSavedPerFutureRequest: number; breakEvenRequests: number; worthwhile: boolean }
+
+/** Include the paid summary request before deciding to replace reusable conversation history. */
+export function estimateCompactionEconomics(inputTokens: number, predictedOutputTokens: number, expectedFutureRequests: number): CompactionEconomics {
+	const input = Math.max(0, Math.ceil(inputTokens))
+	const output = Math.max(0, Math.ceil(predictedOutputTokens))
+	const saved = Math.max(0, input - output)
+	const summaryCost = input + output
+	const breakEvenRequests = saved > 0 ? Math.ceil(summaryCost / saved) : Number.POSITIVE_INFINITY
+	return { estimatedSummaryTokens: output, estimatedSummaryRequestTokens: summaryCost, estimatedTokensSavedPerFutureRequest: saved, breakEvenRequests, worthwhile: saved > 0 && expectedFutureRequests >= breakEvenRequests }
+}
+
 /**
  * Choose the index in `messages` where the kept (verbatim) tail begins. Everything in
  * [startIdx, boundary) gets summarized; [boundary, end) is kept as-is.

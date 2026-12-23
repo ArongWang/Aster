@@ -7,7 +7,7 @@ import { IWorkspaceContextService } from '../../../../platform/workspace/common/
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ChatMessage } from '../common/chatThreadServiceTypes.js';
 import { getIsReasoningEnabledState, getReservedOutputTokenSpace, getModelCapabilities } from '../common/modelCapabilities.js';
-import { reParsedToolXMLString, chat_systemMessage, augmentChatMessagesWithHarnessContext } from '../common/prompt/prompts.js';
+import { reParsedToolXMLString, chat_systemMessage, augmentChatMessagesWithHarnessContext, availableTools } from '../common/prompt/prompts.js';
 import { AnthropicLLMChatMessage, AnthropicReasoning, LLMChatMessage, LLMFIMMessage, OpenAILLMChatMessage, RawToolParamsObj, ToolPolicy } from '../common/sendLLMMessageTypes.js';
 import { IVoidSettingsService } from '../common/orbitSettingsService.js';
 import { ChatMode, FeatureName, ModelSelection, ProviderName } from '../common/orbitSettingsTypes.js';
@@ -589,6 +589,7 @@ const prepareOpenAIOrAnthropicMessages = ({
 	supportsAnthropicReasoning,
 	contextWindow,
 	reservedOutputTokenSpace,
+	inputOverheadChars = 0,
 }: {
 	messages: SimpleLLMMessage[],
 	systemMessage: string,
@@ -598,6 +599,7 @@ const prepareOpenAIOrAnthropicMessages = ({
 	supportsAnthropicReasoning: boolean,
 	contextWindow: number,
 	reservedOutputTokenSpace: number | null | undefined,
+	inputOverheadChars?: number;
 }): { messages: AnthropicOrOpenAILLMMessage[], separateSystemMessage: string | undefined } => {
 
 	// Reserve room for the model's output, but never more than 1/4 of the window (the previous
@@ -671,7 +673,7 @@ const prepareOpenAIOrAnthropicMessages = ({
 		return { largestIndex, largestWeight }
 	}
 
-	const totalContentLen = () => messages.reduce((sum, m) => sum + m.content.length, 0)
+	const totalContentLen = () => messages.reduce((sum, m) => sum + m.content.length, 0) + inputOverheadChars
 
 	// Input budget in characters. Never let this collapse below a small floor so a huge reserve
 	// on a tiny window can't force total truncation.
@@ -835,6 +837,7 @@ const prepareMessages = (params: {
 	supportsAnthropicReasoning: boolean,
 	contextWindow: number,
 	reservedOutputTokenSpace: number | null | undefined,
+	inputOverheadChars?: number;
 	providerName: ProviderName
 }): { messages: LLMChatMessage[], separateSystemMessage: string | undefined } => {
 
@@ -1023,6 +1026,7 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 
 		const isReasoningEnabled = getIsReasoningEnabledState(featureName, providerName, modelName, modelSelectionOptions, overridesOfModel)
 		const reservedOutputTokenSpace = getReservedOutputTokenSpace(providerName, modelName, { isReasoningEnabled, overridesOfModel })
+		const inputOverheadChars = 32_000 + simpleMessages.reduce((sum, message) => sum + (message.role === 'user' ? (message.images?.length ?? 0) * 16_384 : 0), 0)
 
 		const { messages, separateSystemMessage } = prepareMessages({
 			messages: simpleMessages,
@@ -1034,6 +1038,7 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 			contextWindow,
 			reservedOutputTokenSpace,
 			providerName,
+			inputOverheadChars,
 		})
 		return { messages, separateSystemMessage };
 	}
@@ -1068,6 +1073,11 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 		// Per-turn harness context (mode reminder + timestamp + <user_query> wrap) on the latest
 		// user message — applied at LLM-prepare time only, never stored in chat history.
 		const llmMessages = augmentChatMessagesWithHarnessContext(this._chatMessagesToSimpleMessages(chatMessages), chatMode)
+		const mcpTools = this.mcpService.getMCPTools(agentWorkspaceId)
+		const allowedTools = availableTools(chatMode, mcpTools, toolPolicy) ?? []
+		const toolSchemaChars = JSON.stringify(allowedTools.map(tool => ({ name: tool.name, description: tool.description, params: tool.params, inputSchema: tool.inputSchema }))).length
+		const imageEstimateChars = llmMessages.reduce((sum, message) => sum + (message.role === 'user' ? (message.images?.length ?? 0) * 16_384 : 0), 0)
+		const inputOverheadChars = 32_000 + toolSchemaChars + imageEstimateChars
 
 		const { messages, separateSystemMessage } = prepareMessages({
 			messages: llmMessages,
@@ -1079,6 +1089,7 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 			contextWindow,
 			reservedOutputTokenSpace,
 			providerName,
+			inputOverheadChars,
 		})
 		return { messages, separateSystemMessage };
 	}

@@ -111,7 +111,7 @@ export const formatSubAgentLiveStatus = (opts: {
 			const verb = resolved ? RUNNING_VERBS[resolved] : undefined;
 			return verb ?? activity;
 		}
-		return 'Planning next moves';
+		return 'Working';
 	}
 
 	const lastTool = findLastToolMessage(conversation);

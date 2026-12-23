@@ -11,12 +11,12 @@ import { IStorageService, StorageScope, StorageTarget } from '../../../../platfo
 import { URI } from '../../../../base/common/uri.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { ILLMMessageService } from '../common/sendLLMMessageService.js';
-import { chat_userMessageContent, isABuiltinToolName, isLLMHiddenBuiltinToolName, llmVisibleBuiltinToolNames, readOnlyToolNames, resolveBuiltinToolName, resolveBuiltinToolNameLoose, InternalToolInfo } from '../common/prompt/prompts.js';
+import { chat_userMessageContent, builtinToolNamesForMode, isMCPToolReadOnly, isABuiltinToolName, isLLMHiddenBuiltinToolName, readOnlyToolNames, resolveBuiltinToolName, resolveBuiltinToolNameLoose, InternalToolInfo } from '../common/prompt/prompts.js';
 import { parseSlashTokenNames } from '../common/slashCommands/slashTokens.js';
 import { AnthropicReasoning, getErrorMessage, LLMUsage, RawToolCallObj, RawToolParamsObj } from '../common/sendLLMMessageTypes.js';
 import { generateUuid, isUUID } from '../../../../base/common/uuid.js';
 import { FeatureName, ModelSelection, ModelSelectionOptions } from '../common/orbitSettingsTypes.js';
-import { getModelCapabilities } from '../common/modelCapabilities.js';
+import { getModelCapabilities, getSendableReasoningInfo } from '../common/modelCapabilities.js';
 import { computeInputBudgetChars } from '../common/toolOutputBudget.js';
 import { selectCompactionBoundary } from '../common/compactionHelpers.js';
 import { IVoidSettingsService } from '../common/orbitSettingsService.js';
@@ -65,6 +65,9 @@ import { cloneQueuedTextQuotes, cloneStagingSelection, queuedUserMessagesEqual, 
 import { appendTextQuotesToPrompt } from '../common/textQuoteAttachments.js';
 import { resolveShellWorkingDirectory } from '../common/shellToolHelpers.js';
 import { assertNoWorkspaceSymlinkTraversal } from '../common/agentPathSecurity.js';
+import { EditFailure } from '../common/editGuard.js';
+import { openAIResponsesCacheDiagnosticsSupported, openAIResponsesCacheScope } from '../common/openAIResponsesRequest.js';
+import { completeLLMRequest, emptyLLMRequestUsageSummary, failLLMRequest, recordLLMToolExecution, startLLMRequest, updateThreadTaskUsage, type LLMRequestUsageSummary, type ThreadTaskUsage, type LLMToolExecution } from '../common/llmRequestUsageSummary.js';
 
 export type { QueuedUserMessage } from '../common/messageQueueHelpers.js';
 
@@ -278,6 +281,10 @@ export type ThreadType = {
 	linkedPlanPath?: string; // Path to linked plan file for bidirectional sync
 	planDraft?: PlanDraft; // Ephemeral plan draft (cleared after save)
 	compaction?: ThreadCompaction; // Cursor-style summarization of older turns (persisted)
+	usageSummary?: LLMRequestUsageSummary;
+	taskUsage?: ThreadTaskUsage;
+	responsesCacheResponseId?: string;
+	responsesCacheScope?: string;
 
 	/**
 	 * Agent-window project workspace this thread belongs to.
@@ -533,7 +540,7 @@ export interface IChatThreadService {
 	editUserMessageAndStreamResponse({ userMessage, messageIdx, threadId, _textQuotes, _chatSelections }: { userMessage: string, messageIdx: number, threadId: string, _textQuotes?: TextQuoteAttachment[], _chatSelections?: StagingSelectionItem[] }): Promise<void>;
 
 	// call to add a message
-	addUserMessageAndStreamResponse({ userMessage, llmInstructions, _chatSelections, _images, _textQuotes, threadId }: { userMessage: string, llmInstructions?: string, _chatSelections?: StagingSelectionItem[], _images?: string[], _textQuotes?: TextQuoteAttachment[], threadId: string }): Promise<void>;
+	addUserMessageAndStreamResponse({ userMessage, llmInstructions, planBuild, _chatSelections, _images, _textQuotes, threadId }: QueuedUserMessage & { threadId: string }): Promise<void>;
 
 	// message queueing (Cursor-style: sending while the agent runs queues instead of aborting)
 	/** Messages queued while the agent is running; drained FIFO as each run ends. */
@@ -574,6 +581,7 @@ export interface IChatThreadService {
 	/** Live internal conversation for a sub-agent task tool (for popup UI). */
 	getSubAgentConversation(toolId: string): Readonly<ChatMessage[]> | undefined;
 	getLatestThreadUsage(threadId: string): Readonly<LLMUsage> | undefined;
+	getThreadLLMUsageSummary(threadId: string): Readonly<LLMRequestUsageSummary> | undefined;
 
 	/**
 	 * Current context size for a thread: the last provider-reported prompt token count when
@@ -621,6 +629,8 @@ export interface IChatThreadService {
 
 	/** Returns the current build phase for a thread (Build button). */
 	getPlanBuildState(threadId: string): PlanBuildState;
+	/** Whether the current task was launched with Build, including approval continuations. */
+	isExecutingPlan(threadId: string): boolean;
 	/** Updates the build phase for a thread. */
 	setPlanBuildState(threadId: string, state: PlanBuildState): void;
 	/** Fires when a thread's plan build state changes. */
@@ -692,6 +702,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 	/** Per-thread UI build phase (Build button). Not persisted. */
 	private readonly _planBuildStateByThread: Map<string, PlanBuildState> = new Map();
+	private readonly _planBuildThreads = new Set<string>();
+	private readonly _responsesCacheEndpointByThread = new Map<string, string>();
 	/** In-flight agent runs keyed by thread (for plan Build completion tracking). */
 	private readonly _pendingAgentRunByThread = new Map<string, Promise<void>>();
 
@@ -718,7 +730,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// Latest provider-reported token usage per thread. The last turn's promptTokens is the
 	// best real measure of current context size; used by context-window management and the UI.
 	private readonly _latestUsageByThread = new Map<string, LLMUsage>();
-
 	/** Latest completed reply speed per thread. In-flight requests never replace this value. */
 	private readonly _generationSpeedByThread = new Map<string, number>();
 	/** Start/first-output timestamps for the currently active request, if any. */
@@ -1023,6 +1034,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 
 	dangerousSetState = (newState: ThreadsState) => {
+		this._planBuildThreads.clear()
+		this._responsesCacheEndpointByThread.clear()
 		this.state = newState
 		for (const key of Object.keys(this._turnSequenceOfThread)) {
 			delete this._turnSequenceOfThread[key]
@@ -1030,6 +1043,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._onDidChangeCurrentThread.fire()
 	}
 	resetState = () => {
+		this._planBuildThreads.clear()
+		this._responsesCacheEndpointByThread.clear()
 		this.state = { allThreads: {}, currentThreadId: null as unknown as string, agentWindowThreadId: null } // see constructor
 		for (const key of Object.keys(this._turnSequenceOfThread)) {
 			delete this._turnSequenceOfThread[key]
@@ -1150,7 +1165,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				if (this.state.allThreads[threadId]?.sessionKind === 'side-chat') continue
 				// Persist text + file/selection context. Drop heavy image data-URIs from the persisted copy
 				// (they can be re-attached after a reload); the string replacer caps any oversized field.
-				out[threadId] = queue.map(q => ({ userMessage: q.userMessage, llmInstructions: q.llmInstructions, _chatSelections: q._chatSelections, _textQuotes: cloneQueuedTextQuotes(q._textQuotes) }))
+				out[threadId] = queue.map(q => ({ userMessage: q.userMessage, llmInstructions: q.llmInstructions, planBuild: q.planBuild, _chatSelections: q._chatSelections, _textQuotes: cloneQueuedTextQuotes(q._textQuotes) }))
 			}
 			if (Object.keys(out).length === 0) {
 				this._storageService.remove(QUEUED_MESSAGES_STORAGE_KEY, StorageScope.APPLICATION)
@@ -1196,9 +1211,70 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._latestUsageByThread.set(threadId, usage)
 	}
 
+	private _updateThreadLLMUsageSummary(threadId: string, update: (current: LLMRequestUsageSummary) => LLMRequestUsageSummary, taskId: number | undefined): void {
+		const thread = this.state.allThreads[threadId]
+		if (!thread) return
+		const current = thread.usageSummary ?? emptyLLMRequestUsageSummary()
+		const updatedThread = {
+			...thread,
+			usageSummary: update(current),
+			...(taskId === undefined ? {} : { taskUsage: updateThreadTaskUsage(thread.taskUsage, taskId, update) }),
+		}
+		const allThreads = { ...this.state.allThreads, [threadId]: updatedThread }
+		this._storeAllThreads(allThreads)
+		this._setState({ allThreads })
+	}
+
+	/** Capture the task and start time once, including when a later turn supersedes this one. */
+	private _beginRequest(threadId: string, taskId: number, turnSequence: number, modelSelection: ModelSelection, modelSelectionOptions: ModelSelectionOptions | undefined, attempt: number, compaction = false) {
+		const { providerName, modelName } = modelSelection
+		const { overridesOfModel } = this._settingsService.state
+		const caps = getModelCapabilities(providerName, modelName, overridesOfModel)
+		const costRates = caps.isUnrecognizedModel || providerName === 'openAICompatible' || providerName === 'ccswitch'
+			? undefined
+			: { input: caps.cost.input, cacheRead: caps.cost.cache_read, cacheWrite: caps.cost.cache_write, output: caps.cost.output }
+		const reasoning = getSendableReasoningInfo('Chat', providerName, modelName, modelSelectionOptions, overridesOfModel)
+		const effort = !reasoning?.isReasoningEnabled ? undefined : reasoning.type === 'effort_slider_value' ? reasoning.reasoningEffort : String(reasoning.reasoningBudget)
+		const requestId = generateUuid()
+		const startedAt = Date.now()
+		let firstTokenWaitMs: number | undefined
+		let finished = false
+		const update = (fn: (usage: LLMRequestUsageSummary) => LLMRequestUsageSummary) => this._updateThreadLLMUsageSummary(threadId, fn, taskId)
+		update(current => startLLMRequest(current, { requestId, taskId, turnSequence, startedAt, modelSelection, effort, attempt, compaction }))
+		return {
+			firstToken: () => { firstTokenWaitMs ??= Date.now() - startedAt },
+			complete: (usage: LLMUsage | undefined, toolCallCount: number, cacheScope?: string) => {
+				if (finished) return
+				finished = true
+				const durationMs = Date.now() - startedAt
+				update(current => completeLLMRequest(current, { requestId, providerName, usage, costRates, cacheDiagnostics: usage?.cacheDiagnostics, durationMs, firstTokenWaitMs, toolCallCount }))
+				const thread = this.state.allThreads[threadId]
+				if (thread && cacheScope && usage?.responseId && this._isLatestTurn(threadId, turnSequence)) {
+					const allThreads = { ...this.state.allThreads, [threadId]: { ...thread, responsesCacheResponseId: usage.responseId, responsesCacheScope: cacheScope } }
+					this._storeAllThreads(allThreads)
+					this._setState({ allThreads })
+				}
+			},
+			fail: (aborted = false) => {
+				if (finished) return
+				finished = true
+				const durationMs = Date.now() - startedAt
+				update(current => failLLMRequest(current, durationMs, aborted, requestId, firstTokenWaitMs))
+			},
+		}
+	}
+
+	private _recordThreadToolExecution(threadId: string, taskId: number | undefined, opts: LLMToolExecution): void {
+		this._updateThreadLLMUsageSummary(threadId, current => recordLLMToolExecution(current, opts), taskId)
+	}
+
 	/** The latest provider-reported usage for a thread, if any turn has completed with usage data. */
 	getLatestThreadUsage(threadId: string): Readonly<LLMUsage> | undefined {
 		return this._latestUsageByThread.get(threadId)
+	}
+
+	getThreadLLMUsageSummary(threadId: string): Readonly<LLMRequestUsageSummary> | undefined {
+		return this.state.allThreads[threadId]?.usageSummary
 	}
 
 	/**
@@ -1389,13 +1465,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 	/** One-shot, no-tools LLM call that produces the compaction summary. Resolves null on any failure
 	 * so the caller can fall back to deterministic truncation. */
-	private _summarizeForCompaction(modelSelection: ModelSelection, priorSummary: string | undefined, messagesToSummarize: ChatMessage[]): Promise<string | null> {
+	private _summarizeForCompaction(threadId: string, taskId: number, turnSequence: number, modelSelection: ModelSelection, priorSummary: string | undefined, messagesToSummarize: ChatMessage[], retry = false): Promise<string | null> {
 		return new Promise<string | null>((resolve) => {
 			const transcript = this._transcriptForSummarization(messagesToSummarize)
 			if (!transcript.trim()) { resolve(null); return }
 			const userContent = (priorSummary ? `Previous summary:\n${priorSummary}\n\n` : '') + `Conversation transcript to fold into the summary:\n\n${transcript}`
-			let settled = false
-			const done = (v: string | null) => { if (!settled) { settled = true; resolve(v) } }
+			const request = this._beginRequest(threadId, taskId, turnSequence, modelSelection, undefined, retry ? 2 : 1, true)
 			const token = this._llmMessageService.sendLLMMessage({
 				messagesType: 'chatMessages',
 				chatMode: null,
@@ -1406,18 +1481,23 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				logging: { loggingName: 'Chat - Compaction' },
 				separateSystemMessage: COMPACTION_SYSTEM_PROMPT,
 				suppressStreamingEvents: true,
-				onText: () => { },
-				onFinalMessage: ({ fullText }) => done(fullText?.trim() || null),
-				onError: () => done(null),
-				onAbort: () => done(null),
+				onText: ({ fullText, fullReasoning, toolCall, toolCalls }) => {
+					if (fullText || fullReasoning || toolCall || toolCalls?.length) request.firstToken()
+				},
+				onFinalMessage: ({ fullText, usage }) => {
+					request.complete(usage, 0)
+					resolve(fullText?.trim() || null)
+				},
+				onError: () => { request.fail(); resolve(null) },
+				onAbort: () => { request.fail(true); resolve(null) },
 			})
-			if (!token) done(null)
+			if (!token) { request.fail(); resolve(null) }
 		})
 	}
 
 	/** If the thread's prompt is approaching the model's context window, summarize older turns and
 	 * record the compaction so subsequent turns send [task + summary + recent turns]. */
-	private async _maybeCompactThread(threadId: string, modelSelection: ModelSelection | null, messages: ChatMessage[]): Promise<void> {
+	private async _maybeCompactThread(threadId: string, taskId: number, turnSequence: number, modelSelection: ModelSelection | null, messages: ChatMessage[]): Promise<void> {
 		if (!modelSelection) return
 
 		const { overridesOfModel } = this._settingsService.state
@@ -1462,10 +1542,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (boundary === null) return
 
 		const toSummarize = messages.slice(startIdx, boundary)
-		let summary = await this._summarizeForCompaction(modelSelection, existing?.summaryText, toSummarize)
+		let summary = await this._summarizeForCompaction(threadId, taskId, turnSequence, modelSelection, existing?.summaryText, toSummarize)
+		if (!this._isLatestTurn(threadId, turnSequence)) return
 		if (!summary) {
 			// A4: retry once — a transient LLM error shouldn't immediately drop us to lossy truncation.
-			summary = await this._summarizeForCompaction(modelSelection, existing?.summaryText, toSummarize)
+			summary = await this._summarizeForCompaction(threadId, taskId, turnSequence, modelSelection, existing?.summaryText, toSummarize, true)
 		}
 		if (!summary) {
 			// Both attempts failed. Deterministic truncation still guarantees a fit, but it trims detail
@@ -1481,7 +1562,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		// Re-validate: the thread may have changed while the summary was generating.
 		const latest = this.state.allThreads[threadId]?.messages
-		if (!latest || latest.length < boundary || latest[boundary]?.role !== 'user') return
+		if (!this._isLatestTurn(threadId, turnSequence) || !latest || latest.length < boundary || latest[boundary]?.role !== 'user') return
 
 		// Older versions persisted raw transcripts under the repository. Remove
 		// that app-generated legacy artifact; the full conversation already lives
@@ -1780,6 +1861,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			return
 		}
 		if (state.isRunning === undefined && state.error) {
+			this._planBuildThreads.delete(threadId)
 			this._clearToolProgressOverlay(threadId)
 		}
 		this.streamState[threadId] = this._preserveStreamExtras(threadId, state)
@@ -1980,6 +2062,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const { name, id, rawParams, mcpServerName, params } = toolRequest
 
 		const errorMessage = this.toolErrMsgs.rejected
+		this._planBuildThreads.delete(threadId)
 		this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', params: params, name: name, content: errorMessage, result: null, id, rawParams, mcpServerName })
 		this._setStreamState(threadId, undefined)
 	}
@@ -2071,6 +2154,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	async abortRunning(threadId: string) {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return // should never happen
+		this._planBuildThreads.delete(threadId)
 		this._invalidateActiveTurn(threadId)
 		// explicit stop cancels everything pending, including queued messages
 		this._clearQueuedUserMessages(threadId)
@@ -2202,16 +2286,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				preapproved: true;
 				unvalidatedToolParams: RawToolParamsObj;
 				validatedParams: ToolCallParams<ToolName>;
-				executionContext?: { modelSelection: ModelSelection | null; modelSelectionOptions: ModelSelectionOptions | undefined; turnSequence?: number };
+				executionContext?: { modelSelection: ModelSelection | null; modelSelectionOptions: ModelSelectionOptions | undefined; turnSequence: number; taskId: number };
 				deferImageMessages?: boolean;
 			}
 			| {
 				preapproved: false;
 				unvalidatedToolParams: RawToolParamsObj;
-				executionContext?: { modelSelection: ModelSelection | null; modelSelectionOptions: ModelSelectionOptions | undefined; turnSequence?: number };
+				executionContext?: { modelSelection: ModelSelection | null; modelSelectionOptions: ModelSelectionOptions | undefined; turnSequence: number; taskId: number };
 				deferImageMessages?: boolean;
 			},
-	): Promise<{ awaitingUserApproval?: boolean, interrupted?: boolean, imageMessages?: ChatMessage[] }> => {
+	): Promise<{ awaitingUserApproval?: boolean, interrupted?: boolean, halted?: boolean, imageMessages?: ChatMessage[] }> => {
 
 		// compute these below
 		let toolParams: ToolCallParams<ToolName>
@@ -2230,18 +2314,32 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const effectiveToolName = builtinToolName ?? toolName
 		const isBuiltInTool = !!builtinToolName
 		const effectiveMcpServerName = isBuiltInTool ? undefined : (mcpServerName ?? mcpTool?.mcpServerName)
+		const toolStartedAt = Date.now()
+		const isReadOnlyMcp = !!mcpTool && isMCPToolReadOnly(mcpTool)
+		const rawSubAgentType = typeof opts.unvalidatedToolParams.subagent_type === 'string' ? opts.unvalidatedToolParams.subagent_type.trim() : ''
+		const isReadOnlySubAgent = builtinToolName === 'task' && !!rawSubAgentType && getSubAgent(rawSubAgentType)?.permissionMode === 'read_only'
+		const toolClassification: 'read-only' | 'mutating' | 'unknown' =
+			(isBuiltInTool && (readOnlyToolNames.includes(builtinToolName!) || isReadOnlySubAgent)) || isReadOnlyMcp
+				? 'read-only'
+				: isBuiltInTool || mcpTool ? 'mutating' : 'unknown'
+		const recordToolExecution = (failed: boolean, resultChars = 0, lintErrorCount = 0) => this._recordThreadToolExecution(threadId, opts.executionContext?.taskId, {
+			lintErrorCount,
+			toolName: effectiveToolName,
+			durationMs: Date.now() - toolStartedAt,
+			resultChars,
+			classification: toolClassification,
+			failed,
+		})
 		const attachEditToolSnapshot = () => {
-			if (builtinToolName === 'StrReplace') {
-				this._attachToolSnapshotToLatestCheckpoint({ threadId, uri: (toolParams as BuiltinToolCallParams['StrReplace']).path })
-			}
-			else if (builtinToolName === 'Write') {
-				this._attachToolSnapshotToLatestCheckpoint({ threadId, uri: (toolParams as BuiltinToolCallParams['Write']).path })
+			if (builtinToolName === 'StrReplace' || builtinToolName === 'ApplyPatch' || builtinToolName === 'Write') {
+				this._attachToolSnapshotToLatestCheckpoint({ threadId, uri: (toolParams as BuiltinToolCallParams[typeof builtinToolName]).path })
 			}
 		}
 
 		if (builtinToolName && isLLMHiddenBuiltinToolName(builtinToolName)) {
 			const errorMessage = HIDDEN_TOOL_REPLACEMENT_MESSAGE(effectiveToolName)
 			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: {}, result: errorMessage, name: effectiveToolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, mcpServerName: undefined })
+			recordToolExecution(true, errorMessage.length)
 			return {}
 		}
 
@@ -2250,6 +2348,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			try {
 				if (builtinToolName) {
 					const params = this._toolsService.validateParams[builtinToolName](opts.unvalidatedToolParams)
+					if (builtinToolName === 'TodoWrite') {
+						const thread = this.state.allThreads[threadId]
+						const updates = params as BuiltinToolCallParams['TodoWrite']
+						if (!this.isExecutingPlan(threadId) || !thread?.todoList || updates.todos.some(item => !item.status || !thread.todoList?.some(step => step.id === item.id))) {
+							throw new Error('Only existing steps of the approved plan can be updated.')
+						}
+						updates.todos = updates.todos.map(({ id, status }) => ({ id, status }))
+						updates.merge = true
+					}
 					toolParams = builtinToolName === 'Shell'
 						? {
 							...params as BuiltinToolCallParams['Shell'],
@@ -2272,6 +2379,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// messages with the same id would produce a duplicate `tool_call_id` in
 				// the OpenAI payload and trigger a 400 error.
 				this._updateLatestTool(threadId, { role: 'tool', type: 'invalid_params', rawParams: opts.unvalidatedToolParams, result: null, name: effectiveToolName, content: errorMessage, id: toolId, mcpServerName: effectiveMcpServerName })
+				recordToolExecution(true, errorMessage.length)
 				return {}
 			}
 			// once validated, record the snapshot for any mutating tool on the current checkpoint
@@ -2427,27 +2535,37 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// Tool is neither builtin nor MCP - this is an unknown tool
 				// This should not happen if filtering is done correctly upstream, but handle gracefully
 				console.error(`[chatThreadService] Unknown tool '${effectiveToolName}' reached _runToolCall. This should have been filtered out.`)
-				const errorMessage = `Tool '${effectiveToolName}' is not available. Available tools include built-in tools (${llmVisibleBuiltinToolNames.join(', ')})${mcpTools && mcpTools.length > 0 ? ' and configured MCP tools' : ''}.`
+				const errorMessage = `Tool '${effectiveToolName}' is not available. Use only tools offered in the current mode.`
 				this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: effectiveToolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, mcpServerName: effectiveMcpServerName })
+				recordToolExecution(true, errorMessage.length)
 				return {}
 			}
 
-			if (interrupted) { return { interrupted: true } } // the tool result is added where we interrupt, not here
-
-			// If the turn was aborted/superseded while this tool was in flight (e.g. an MCP
-			// tool whose interruptor is a no-op), drop the late result instead of writing it back.
-			const ts = opts.executionContext?.turnSequence
-			if (ts !== undefined && !this._isLatestTurn(threadId, ts)) { return { interrupted: true } }
+			const turnSequence = opts.executionContext?.turnSequence
+			if (interrupted || (turnSequence !== undefined && !this._isLatestTurn(threadId, turnSequence))) {
+				recordToolExecution(false)
+				return { interrupted: true }
+			}
 		}
 		catch (error) {
 			if (isBackgroundTaskTool) {
 				this._forgetPendingBackgroundTask(threadId, toolId);
 			}
 			resolveInterruptor(() => { }) // resolve for the sake of it
-			if (interrupted) { return { interrupted: true } } // the tool result is added where we interrupt, not here
+			const turnSequence = opts.executionContext?.turnSequence
+			if (interrupted || (turnSequence !== undefined && !this._isLatestTurn(threadId, turnSequence))) {
+				recordToolExecution(false)
+				return { interrupted: true }
+			} // stale results must not interrupt a newer turn
 
 			const errorMessage = getErrorMessage(error)
 			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: effectiveToolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, mcpServerName: effectiveMcpServerName })
+			recordToolExecution(true, errorMessage.length)
+			if (error instanceof EditFailure && error.kind === 'conflict') {
+				this._pauseQueue(threadId)
+				this._setStreamState(threadId, { isRunning: undefined, error: { message: error.message, fullError: null } })
+				return { halted: true }
+			}
 			return {}
 		} finally {
 			// Background task progress-overlay entries are cleared by the onBackgroundComplete
@@ -2470,11 +2588,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		} catch (error) {
 			const errorMessage = this.toolErrMsgs.errWhenStringifying(error)
 			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: effectiveToolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, mcpServerName: effectiveMcpServerName })
+			recordToolExecution(true, errorMessage.length)
 			return {}
 		}
 
 		// 5. add to history and keep going
 		this._updateLatestTool(threadId, { role: 'tool', type: 'success', params: toolParams, result: toolResult, name: effectiveToolName, content: toolResultStr, id: toolId, rawParams: opts.unvalidatedToolParams, mcpServerName: effectiveMcpServerName })
+		const lintErrors = builtinToolName === 'StrReplace' || builtinToolName === 'ApplyPatch' || builtinToolName === 'Write'
+			? (toolResult as Awaited<BuiltinToolResultType['StrReplace']>).lintErrors : null
+		recordToolExecution(false, toolResultStr.length, lintErrors?.filter(item => item.message.startsWith('(error) ')).length)
 
 		// Vision models: deliver image bytes as a user multimodal message (after the tool result).
 		// During a parallel batch these are buffered (deferImageMessages) and appended by the caller
@@ -2519,27 +2641,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		if (isBackgroundTaskTool && (toolResult as any)?.status !== 'background_launched') {
 			this._forgetPendingBackgroundTask(threadId, toolId);
-			}
+		}
 
-			// Special handling for TodoWrite tool
-			if (effectiveToolName === 'TodoWrite') {
-				const thread = this.state.allThreads[threadId];
-				if (thread) {
-					const { todos, merge } = toolParams as BuiltinToolCallParams['TodoWrite'];
-					const finalTodoList = applyTodoWrite(thread.todoList ?? [], todos, merge);
-
-					const newThreads = {
-						...this.state.allThreads,
-						[threadId]: {
-							...thread,
-							todoList: finalTodoList,
-							lastModified: new Date().toISOString(),
-						}
-					};
-
-				this._storeAllThreads(newThreads);
-				this._setState({ allThreads: newThreads });
-			}
+		if (builtinToolName === 'TodoWrite') {
+			const thread = this.state.allThreads[threadId]
+			const { todos, merge } = toolParams as BuiltinToolCallParams['TodoWrite']
+			if (thread) this.setThreadTodoList(threadId, applyTodoWrite(thread.todoList, todos, merge))
 		}
 
 		return opts.deferImageMessages && imageUserMessages.length > 0 ? { imageMessages: imageUserMessages } : {}
@@ -2555,6 +2662,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		callThisToolFirst,
 		additionalSystemContext,
 		turnSequence,
+		newTask = false,
+		planBuild,
 	}: {
 		threadId: string,
 		modelSelection: ModelSelection | null,
@@ -2562,11 +2671,31 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		callThisToolFirst?: ToolMessage<ToolName> & { type: 'tool_request' }
 		additionalSystemContext?: string;
-		turnSequence?: number;
+		turnSequence: number;
+		newTask?: boolean;
+		planBuild?: boolean;
 	}) {
 
-		if (turnSequence !== undefined && !this._isLatestTurn(threadId, turnSequence)) {
+		if (!this._isLatestTurn(threadId, turnSequence)) {
 			throw new StaleTurnError(`Turn ${turnSequence} is no longer the latest turn for thread ${threadId}`)
+		}
+		if (!modelSelection) {
+			this._setStreamState(threadId, { isRunning: undefined, error: { message: 'Select a chat model in Aster settings.', fullError: null } })
+			this._pauseQueue(threadId)
+			return
+		}
+		// A new user message starts a task. Approvals, answers and continuations only advance the turn.
+		const previousTaskId = this.state.allThreads[threadId]?.taskUsage?.taskId
+		const taskId = newTask ? (previousTaskId ?? 0) + 1 : previousTaskId ?? 1
+		if (newTask) {
+			if (planBuild) this._planBuildThreads.add(threadId)
+			else this._planBuildThreads.delete(threadId)
+			const thread = this.state.allThreads[threadId]
+			if (thread) {
+				const allThreads = { ...this.state.allThreads, [threadId]: { ...thread, taskUsage: { taskId, usage: emptyLLMRequestUsageSummary() } } }
+				this._storeAllThreads(allThreads)
+				this._setState({ allThreads })
+			}
 		}
 
 		let interruptedWhenIdle = false
@@ -2576,7 +2705,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// above just defines helpers, below starts the actual function
 		const { chatMode } = this._settingsService.state.globalSettings // should not change as we loop even if user changes it, so it goes here
 		const { overridesOfModel } = this._settingsService.state
-		const parentToolPolicy = undefined
+		const parentToolPolicy = chatMode === 'agent' && this.isExecutingPlan(threadId) ? { trackPlanProgress: true } : undefined
+		const allowedNames = new Set<string>(builtinToolNamesForMode(chatMode, parentToolPolicy))
 
 		let nMessagesSent = 0
 		let shouldSendAnotherMessage = true
@@ -2585,14 +2715,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		// before enter loop, call tool
 		if (callThisToolFirst) {
-			const { interrupted } = await this._runToolCall(threadId, callThisToolFirst.name, callThisToolFirst.id, callThisToolFirst.mcpServerName, {
+			const { interrupted, halted } = await this._runToolCall(threadId, callThisToolFirst.name, callThisToolFirst.id, callThisToolFirst.mcpServerName, {
 				preapproved: true,
 				unvalidatedToolParams: callThisToolFirst.rawParams,
 				validatedParams: callThisToolFirst.params,
-				executionContext: { modelSelection, modelSelectionOptions, turnSequence },
+				executionContext: { modelSelection, modelSelectionOptions, turnSequence, taskId },
 			})
+			if (halted || !this._isLatestTurn(threadId, turnSequence)) return
 			if (interrupted) {
 				this._setStreamState(threadId, undefined)
+				return
 			}
 		}
 		this._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })  // just decorative, for clarity
@@ -2600,7 +2732,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		// tool use loop
 		while (shouldSendAnotherMessage) {
-			if (turnSequence !== undefined && !this._isLatestTurn(threadId, turnSequence)) {
+			if (!this._isLatestTurn(threadId, turnSequence)) {
 				throw new StaleTurnError(`Turn ${turnSequence} is no longer the latest turn for thread ${threadId}`)
 			}
 			// false by default each iteration
@@ -2643,7 +2775,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			const allThreadMessages = this.state.allThreads[threadId]?.messages ?? []
 			// Cursor-style compaction: if the prompt is nearing the context window, summarize older
 			// turns first, then send [task + summary + recent turns] instead of the full transcript.
-			await this._maybeCompactThread(threadId, modelSelection, allThreadMessages)
+			await this._maybeCompactThread(threadId, taskId, turnSequence, modelSelection, allThreadMessages)
+			if (interruptedWhenIdle || !this._isLatestTurn(threadId, turnSequence)) return
 			const chatMessages = this._buildCompactedChatMessages(threadId, this.state.allThreads[threadId]?.messages ?? allThreadMessages)
 			const workspaceFolderPaths = this._getFolderUrisForThread(threadId).map(u => u.fsPath)
 			const agentWorkspaceId = this.state.allThreads[threadId]?.agentWorkspaceId
@@ -2658,6 +2791,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			})
 			const finalSystemMessage = [separateSystemMessage, additionalSystemContext].filter(Boolean).join('\n\n') || undefined
 
+			if (!this._isLatestTurn(threadId, turnSequence)) return
 			if (interruptedWhenIdle) {
 				this._setStreamState(threadId, undefined)
 				return
@@ -2681,22 +2815,38 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				const mcpToolNames = new Set<string>((mcpTools ?? []).map(tool => tool.name))
 				// Fresh output-speed sample for this attempt (retries restart the measurement).
 				this._beginGenerationSample(threadId)
+				const request = this._beginRequest(threadId, taskId, turnSequence, modelSelection, modelSelectionOptions, nAttempts)
+				const requestEffort = getSendableReasoningInfo('Chat', modelSelection.providerName, modelSelection.modelName, modelSelectionOptions, overridesOfModel)
+				const requestEndpoint = modelSelection.providerName === 'openAICompatible' ? this._settingsService.state.settingsOfProvider.openAICompatible.endpoint : ''
+				const cacheDiagnosticsEnabled = openAIResponsesCacheDiagnosticsSupported(modelSelection.providerName, requestEndpoint, modelSelection.modelName)
+				const cacheScope = cacheDiagnosticsEnabled
+					? openAIResponsesCacheScope(modelSelection.providerName, modelSelection.modelName, requestEffort)
+					: undefined
+				const storedThread = this.state.allThreads[threadId]
+				const previousEndpoint = this._responsesCacheEndpointByThread.get(threadId)
+				if (!cacheDiagnosticsEnabled) this._responsesCacheEndpointByThread.delete(threadId)
+				else if (previousEndpoint !== requestEndpoint) this._responsesCacheEndpointByThread.set(threadId, requestEndpoint)
+				const responsesCacheComparisonId = cacheScope && previousEndpoint === requestEndpoint && storedThread?.responsesCacheScope === cacheScope ? storedThread.responsesCacheResponseId : undefined
 				const llmCancelToken = this._llmMessageService.sendLLMMessage({
 					messagesType: 'chatMessages',
 					chatMode,
 					messages: messages,
 					modelSelection,
 					modelSelectionOptions,
+					responsesCacheComparisonId,
 					overridesOfModel,
 					toolPolicy: parentToolPolicy,
 					mcpToolsOverride: mcpTools,
 					logging: { loggingName: `Chat - ${chatMode}`, loggingExtras: { threadId, nMessagesSent, chatMode } },
 					separateSystemMessage: finalSystemMessage,
 					onText: ({ fullText, fullReasoning, toolCall, toolCalls }) => {
+						if (fullText || fullReasoning || toolCall || toolCalls?.length) request.firstToken()
 						// Track output speed for the composer's context indicator (text + reasoning chars).
 						this._recordGenerationProgress(threadId, fullText.length + fullReasoning.length)
-						const normalizedToolCall = toolCall ? normalizeRawToolCallName(toolCall, mcpToolNames) : undefined
-						const normalizedToolCalls = normalizeRawToolCalls(toolCalls, mcpToolNames)
+						const showTool = (tool: RawToolCallObj) => !tool.name || allowedNames.has(tool.name) || mcpToolNames.has(tool.name)
+						const normalized = toolCall ? normalizeRawToolCallName(toolCall, mcpToolNames) : undefined
+						const normalizedToolCall = normalized && showTool(normalized) ? normalized : undefined
+						const normalizedToolCalls = normalizeRawToolCalls(toolCalls, mcpToolNames)?.filter(showTool)
 						this._scheduleLlmStreamState(threadId, { isRunning: 'LLM', llmInfo: { displayContentSoFar: fullText, reasoningSoFar: fullReasoning, toolCallSoFar: normalizedToolCall ?? null, toolCallsSoFar: normalizedToolCalls ?? null }, interrupt: Promise.resolve(() => { if (llmCancelToken) this._llmMessageService.abort(llmCancelToken) }) })
 
 						// NOTE: Removed the streaming placeholder tool logic that was here previously.
@@ -2704,14 +2854,17 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						// These are now added only when tools are actually about to execute (see lines ~950-973)
 					},
 					onFinalMessage: async ({ fullText, fullReasoning, toolCall, toolCalls, anthropicReasoning, usage }) => {
+						request.complete(usage, toolCalls?.length || (toolCall ? 1 : 0), cacheScope)
 						this._completeGenerationSample(threadId, fullText.length + fullReasoning.length, usage?.completionTokens)
 						resMessageIsDonePromise({ type: 'llmDone', toolCall, toolCalls, info: { fullText, fullReasoning, anthropicReasoning }, usage }) // resolve with tool calls
 					},
 					onError: async (error) => {
+						request.fail()
 						this._discardGenerationSample(threadId)
 						resMessageIsDonePromise({ type: 'llmError', error: error })
 					},
 					onAbort: () => {
+						request.fail(true)
 						this._discardGenerationSample(threadId)
 						// stop the loop to free up the promise, but don't modify state (already handled by whatever stopped it)
 						resMessageIsDonePromise({ type: 'llmAborted' })
@@ -2721,6 +2874,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 				// mark as streaming
 				if (!llmCancelToken) {
+					request.fail()
 					this._discardGenerationSample(threadId)
 					// Hard failure to even start the send — return so we don't fall through to the
 					// "task complete" sound/notification on what is actually an error.
@@ -2731,6 +2885,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 				this._setStreamState(threadId, { isRunning: 'LLM', llmInfo: { displayContentSoFar: '', reasoningSoFar: '', toolCallSoFar: null, toolCallsSoFar: null }, interrupt: Promise.resolve(() => this._llmMessageService.abort(llmCancelToken)) })
 				const llmRes = await messageIsDonePromise // wait for message to complete
+				if (!this._isLatestTurn(threadId, turnSequence)) return
 				this._flushLlmStreamState(threadId)
 
 				// if something else started running in the meantime
@@ -2808,8 +2963,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						continue
 					}
 					const isBuiltin = isABuiltinToolName(tool.name)
-					const isMCP = mcpTools?.some(t => t.name === tool.name) ?? false
-					if (isBuiltin && !isMCP && isLLMHiddenBuiltinToolName(tool.name)) {
+					const isMCP = chatMode === 'agent' && mcpToolNames.has(tool.name)
+					if (isBuiltin && !isMCP && !allowedNames.has(tool.name)) {
 						hiddenBuiltinTools.push(tool)
 						continue
 					}
@@ -2822,21 +2977,25 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 				// Record unknown tools as errors in the chat (but don't crash)
 				for (const unknownTool of unknownTools) {
+					this._recordThreadToolExecution(threadId, taskId, { toolName: 'unknown', classification: 'unknown', resultChars: 0, durationMs: 0, failed: true })
 					console.warn(`[chatThreadService] Unknown tool '${unknownTool.name}' - recording as error`)
 					this._addMessageToThread(threadId, {
 						role: 'tool',
 						type: 'tool_error',
 						name: unknownTool.name,
 						params: {},
-						result: `Tool '${unknownTool.name}' is not available. Available tools include built-in tools (${llmVisibleBuiltinToolNames.join(', ')})${mcpTools && mcpTools.length > 0 ? ' and configured MCP tools' : ''}.`,
+						result: `Tool '${unknownTool.name}' is not available. Use only tools offered in the current mode.`,
 						content: `Tool '${unknownTool.name}' is not available.`,
 						id: unknownTool.id,
 						rawParams: unknownTool.rawParams,
 						mcpServerName: undefined
 					})
 				}
-			for (const hiddenTool of hiddenBuiltinTools) {
-				const errorMessage = HIDDEN_TOOL_REPLACEMENT_MESSAGE(hiddenTool.name)
+				for (const hiddenTool of hiddenBuiltinTools) {
+					const errorMessage = isLLMHiddenBuiltinToolName(hiddenTool.name)
+						? HIDDEN_TOOL_REPLACEMENT_MESSAGE(hiddenTool.name)
+						: `Tool '${hiddenTool.name}' is unavailable. Continue with the current mode's tools.`
+					this._recordThreadToolExecution(threadId, taskId, { toolName: hiddenTool.name, classification: 'unknown', resultChars: errorMessage.length, durationMs: 0, failed: true })
 					console.warn(`[chatThreadService] Hidden builtin tool '${hiddenTool.name}' requested - recording as error`)
 					this._addMessageToThread(threadId, {
 						role: 'tool',
@@ -2863,37 +3022,18 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					for (const t of mcpTools ?? []) {
 						mcpToolByName.set(t.name, t)
 					}
-					const isMCPToolReadOnly = (toolName: string): boolean => {
-						const annotations = mcpToolByName.get(toolName)?.annotations as Record<string, unknown> | undefined
-						if (!annotations) return false
-						const readOnly =
-							(annotations.readOnly as boolean | undefined)
-							?? (annotations.readonly as boolean | undefined)
-							?? (annotations.read_only as boolean | undefined)
-						return readOnly === true
+					const parallelTools: RawToolCallObj[] = []
+					const sequentialTools: RawToolCallObj[] = []
+					// A write is a barrier. Do not move later reads ahead of it, even if they look independent.
+					for (const tool of toolsToExecute) {
+						const mcp = mcpToolByName.get(tool.name)
+						const type = tool.rawParams.subagent_type
+						const readOnly = mcp ? isMCPToolReadOnly(mcp)
+							: (isABuiltinToolName(tool.name) && readOnlyToolNames.includes(tool.name))
+							|| (tool.name === 'task' && typeof type === 'string' && getSubAgent(type.trim())?.permissionMode === 'read_only')
+						if (readOnly && !sequentialTools.length) parallelTools.push(tool)
+						else sequentialTools.push(tool)
 					}
-					const isReadOnlyTaskTool = (tool: RawToolCallObj): boolean => {
-						const builtinName = resolveBuiltinToolNameLoose(tool.name)
-						if (builtinName !== 'task') return false
-						const agentType = typeof tool.rawParams.subagent_type === 'string' ? tool.rawParams.subagent_type.trim() : ''
-						if (!agentType) return false
-						return getSubAgent(agentType)?.permissionMode === 'read_only'
-					}
-
-					// Group tools by whether they can be parallelized
-					// A tool is read-only if:
-					// 1. It's a builtin read-only tool (Read, Glob, etc.), OR
-					// 2. It's an MCP tool explicitly annotated as read-only
-					// 3. It's a read-only sub-agent task. This matches Claude Code's guidance that
-					//    independent research agents should be launched in one parallel batch.
-					const parallelTools = toolsToExecute.filter(tool => {
-						const isBuiltinReadOnly = isABuiltinToolName(tool.name) && readOnlyToolNames.includes(tool.name)
-						return isBuiltinReadOnly || isMCPToolReadOnly(tool.name) || isReadOnlyTaskTool(tool)
-					})
-					const mutatingTools = toolsToExecute.filter(tool => {
-						const isBuiltinReadOnly = isABuiltinToolName(tool.name) && readOnlyToolNames.includes(tool.name)
-						return !isBuiltinReadOnly && !isMCPToolReadOnly(tool.name) && !isReadOnlyTaskTool(tool)
-					})
 
 					// Execute read/search/sub-agent research tools in parallel
 					if (parallelTools.length > 0) {
@@ -2931,7 +3071,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 							return this._runToolCall(threadId, tool.name, tool.id, mcpTool?.mcpServerName, {
 								preapproved: false,
 								unvalidatedToolParams: tool.rawParams,
-								executionContext: { modelSelection, modelSelectionOptions, turnSequence },
+								executionContext: { modelSelection, modelSelectionOptions, turnSequence, taskId },
 								deferImageMessages: true,
 							})
 						})
@@ -2939,6 +3079,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						// Check if any tool was interrupted or awaiting approval
 						for (let idx = 0; idx < results.length; idx++) {
 							const result = results[idx]
+							if (result.halted || !this._isLatestTurn(threadId, turnSequence)) return
 							if (result.interrupted) {
 								this._setStreamState(threadId, undefined)
 								return
@@ -2957,12 +3098,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						}
 					}
 
-					// Execute mutating/terminal tools sequentially (one at a time)
+					// Preserve order from the first write or terminal operation onward.
 					if (isRunningWhenEnd !== 'awaiting_user') {
-						for (const tool of mutatingTools) {
+						for (const tool of sequentialTools) {
 							// Check if it's an MCP tool first (by name match), then fall back to builtin
 							const mcpTool = mcpToolByName.get(tool.name)
-							const { awaitingUserApproval, interrupted } = await this._runToolCall(
+							const { awaitingUserApproval, interrupted, halted } = await this._runToolCall(
 								threadId,
 								tool.name,
 								tool.id,
@@ -2970,9 +3111,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 								{
 									preapproved: false,
 									unvalidatedToolParams: tool.rawParams,
-									executionContext: { modelSelection, modelSelectionOptions, turnSequence },
+									executionContext: { modelSelection, modelSelectionOptions, turnSequence, taskId },
 								}
 							)
+							if (halted || !this._isLatestTurn(threadId, turnSequence)) return
 							if (interrupted) {
 								this._setStreamState(threadId, undefined)
 								return
@@ -3005,6 +3147,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (isRunningWhenEnd === 'awaiting_user') {
 			this._setStreamState(threadId, { isRunning: 'awaiting_user', pendingToolRequestId })
 		} else {
+			if (!this._pendingBackgroundTasks.has(threadId) && !this._completedBackgroundResults.has(threadId)) this._planBuildThreads.delete(threadId)
 			this._setStreamState(threadId, { isRunning: isRunningWhenEnd })
 			this._resumeParentAfterBackgroundCompletion(threadId)
 		}
@@ -3368,7 +3511,7 @@ We only need to do it for files that were edited since `from`, ie files between 
 	}
 
 
-	private async _addUserMessageAndStreamResponse({ userMessage, llmInstructions, _chatSelections, _images, _textQuotes, threadId }: { userMessage: string, llmInstructions?: string, _chatSelections?: StagingSelectionItem[], _images?: string[], _textQuotes?: TextQuoteAttachment[], threadId: string }) {
+	private async _addUserMessageAndStreamResponse({ userMessage, llmInstructions, planBuild, _chatSelections, _images, _textQuotes, threadId }: QueuedUserMessage & { threadId: string }) {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return // should never happen
 
@@ -3421,7 +3564,7 @@ We only need to do it for files that were edited since `from`, ie files between 
 
 		this._setThreadState(threadId, { currCheckpointIdx: null, stagedSlashTokens: [] }) // no longer at a checkpoint because started streaming; slash tokens consumed
 
-		const agentPromise = this._runChatAgent({ threadId, ...this._currentModelSelectionProps(), turnSequence });
+		const agentPromise = this._runChatAgent({ threadId, ...this._currentModelSelectionProps(), turnSequence, newTask: true, planBuild });
 		this._trackAgentRun(threadId, agentPromise);
 		this._wrapRunAgentToNotify(agentPromise, threadId);
 
@@ -3557,7 +3700,7 @@ We only need to do it for files that were edited since `from`, ie files between 
 		return true
 	}
 
-	async addUserMessageAndStreamResponse({ userMessage, llmInstructions, _chatSelections, _images, _textQuotes, threadId }: { userMessage: string, llmInstructions?: string, _chatSelections?: StagingSelectionItem[], _images?: string[], _textQuotes?: TextQuoteAttachment[], threadId: string }) {
+	async addUserMessageAndStreamResponse({ userMessage, llmInstructions, planBuild, _chatSelections, _images, _textQuotes, threadId }: QueuedUserMessage & { threadId: string }) {
 		const thread = this.state.allThreads[threadId];
 		if (!thread) return
 
@@ -3584,6 +3727,7 @@ We only need to do it for files that were edited since `from`, ie files between 
 			const queuedEntry: QueuedUserMessage = {
 				userMessage,
 				llmInstructions,
+				planBuild,
 				_chatSelections: _chatSelections ? _chatSelections.map(cloneStagingSelection) : undefined,
 				_images: _images ? [..._images] : undefined,
 				_textQuotes: cloneQueuedTextQuotes(_textQuotes),
@@ -3621,7 +3765,7 @@ We only need to do it for files that were edited since `from`, ie files between 
 		}
 
 		// Now call the original method to add the user message and stream the response
-		await this._addUserMessageAndStreamResponse({ userMessage, llmInstructions, _chatSelections, _images, _textQuotes, threadId });
+		await this._addUserMessageAndStreamResponse({ userMessage, llmInstructions, planBuild, _chatSelections, _images, _textQuotes, threadId });
 
 	}
 
@@ -4167,6 +4311,7 @@ We only need to do it for files that were edited since `from`, ie files between 
 				}
 				delete threadsForCreate[threadId]
 				delete this._turnSequenceOfThread[threadId]
+				this._planBuildThreads.delete(threadId)
 			}
 		}
 
@@ -4250,6 +4395,8 @@ We only need to do it for files that were edited since `from`, ie files between 
 		this._clearToolProgressOverlay(threadId);
 		this._clearLlmStreamThrottle(threadId);
 		this._planBuildStateByThread.delete(threadId);
+		this._planBuildThreads.delete(threadId);
+		this._responsesCacheEndpointByThread.delete(threadId);
 		this._latestUsageByThread.delete(threadId);
 		this._generationSpeedByThread.delete(threadId);
 		this._generationSpeedSampleByThread.delete(threadId);
@@ -4299,6 +4446,10 @@ We only need to do it for files that were edited since `from`, ie files between 
 		const newThread = {
 			...deepClone(threadToDuplicate),
 			id: generateUuid(),
+			usageSummary: undefined,
+			taskUsage: undefined,
+			responsesCacheScope: undefined,
+			responsesCacheResponseId: undefined,
 		}
 		this._turnSequenceOfThread[newThread.id] = 0
 		const newThreads = {
@@ -4830,6 +4981,10 @@ We only need to do it for files that were edited since `from`, ie files between 
 
 	getPlanBuildState(threadId: string): PlanBuildState {
 		return this._planBuildStateByThread.get(threadId) ?? 'idle';
+	}
+
+	isExecutingPlan(threadId: string): boolean {
+		return this._planBuildThreads.has(threadId);
 	}
 
 	setPlanBuildState(threadId: string, state: PlanBuildState): void {

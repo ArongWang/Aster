@@ -1452,6 +1452,7 @@ export const Settings = () => {
 										<SettingsSection title={t('settings.features.section.ai')}>
 										{false && <>
 												<SettingsCell
+													label={displayInfoOfFeatureName('Autocomplete')}
 													description={
 														<>
 											<span>{t('settings.features.autocomplete.experimental')}</span>

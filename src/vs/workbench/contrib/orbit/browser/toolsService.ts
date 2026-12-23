@@ -34,7 +34,11 @@ import {
 	validateReadToolParams,
 } from '../common/readFileToolHelpers.js'
 import { readLimitsForInputBudget } from '../common/toolOutputBudget.js'
-import { applyPatchToContent, normalizePatchEdits } from '../common/patchToolHelpers.js'
+import { LRUCache } from '../../../../base/common/map.js'
+import { stringHash } from '../../../../base/common/hash.js'
+import { EditSyntaxService } from './editSyntaxService.js'
+import { changedLines, EditFailure, EditRecoveryBudget, newDiagnostics, syntaxRegression, verifyFileSnapshot } from '../common/editGuard.js'
+import { applyPatchToContent, assertPatchSnapshotVersion, normalizePatchEdits, type PatchEdit } from '../common/patchToolHelpers.js'
 import { updatePlanSection, addTodoToChecklist, markTodoComplete, isValidSectionName, PlanSection, injectOverviewIntoPlan, validateTodos, TodoItem as PlanTodoItem } from '../common/planTemplate.js'
 import {
 	applyStringReplaceToContent,
@@ -177,6 +181,7 @@ const validateBoolean = (b: unknown, opts: { default: boolean }) => {
 }
 
 export class ToolsService implements IToolsService {
+	private readonly _editRecoveryBudget = new EditRecoveryBudget()
 
 	readonly _serviceBrand: undefined;
 
@@ -311,6 +316,74 @@ export class ToolsService implements IToolsService {
 		};
 		const assertAgentPathSafe = (uri: URI, allowMissingLeaf = false) =>
 			assertNoWorkspaceSymlinkTraversal(uri, getEffectiveWorkspaceFolders(), candidate => fileService.stat(candidate), allowMissingLeaf);
+
+		const readRevisions = new LRUCache<string, number>(512)
+		const revisionKey = (thread: string | null, uri: URI) => JSON.stringify([thread, uri.toString()])
+		let syntax: EditSyntaxService | undefined
+		const guardedEdit = (path: URI, threadId: string | null, edits: PatchEdit[], single: boolean) => {
+			const taskId = threadId ? this.chatThreadService.state.allThreads[threadId]?.taskUsage?.taskId : undefined
+			return this._editRecoveryBudget.run(revisionKey(threadId, path), taskId, () => applyEdit(path, threadId, edits, single))
+		}
+		const applyEdit = async (path: URI, threadId: string | null, edits: PatchEdit[], single: boolean) => {
+			const tool = single ? 'StrReplace' : 'ApplyPatch'
+			await assertPathIsFile(path, tool, fileService)
+			const { model } = await voidModelService.getModelSafe(path)
+			if (!model) throw new Error(tool + ': could not open file.')
+			const version = model.getVersionId()
+			const before = model.getValue()
+			const key = revisionKey(threadId, path)
+			const lastRead = readRevisions.get(key)
+			if (lastRead !== undefined && lastRead !== stringHash(before, 0)) {
+				throw new EditFailure('snapshot', 'File changed since Read. Re-read the target before retrying. Nothing written.')
+			}
+			let candidate: string
+			try {
+				candidate = applyPatchToContent(before, edits).content
+			} catch (error) {
+				throw new EditFailure('anchor', String(error).replace('ApplyPatch:', tool + ':'))
+			}
+			const range = changedLines(before, candidate)
+			const baseline = this._getLintErrors(path).lintErrors
+			syntax ??= this._instantiationService.createInstance(EditSyntaxService)
+			await syntax.preflight(model.getLanguageId(), before, candidate)
+			// Never save an unrelated dirty buffer as a side effect of a failed edit.
+			const verify = async (content: string, expected: number) => {
+				const disk = (await fileService.readFile(path)).value.toString()
+				if (model.isDisposed() || voidModelService.getModel(path).model !== model || this.commandBarService.getStreamState(path) === 'streaming') {
+					throw new EditFailure('snapshot', 'Editor changed or is streaming. Re-read before retrying.')
+				}
+				assertPatchSnapshotVersion(expected, model.getVersionId())
+				verifyFileSnapshot(content, model.getValue(), disk)
+			}
+			await verify(before, version)
+			assertPatchSnapshotVersion(version, model.getVersionId())
+			const saving = single
+				? editCodeService.instantlyApplyStrReplace({ uri: path, ...edits[0], expectedVersionId: version })
+				: editCodeService.instantlyWriteFile({ uri: path, contents: candidate, expectedVersionId: version })
+			// Both instant paths mutate synchronously before awaiting the durable save.
+			const appliedVersion = model.getVersionId()
+			await saving
+			await this._waitForLintSettle(path, 2000)
+			const added = newDiagnostics(baseline, this._getLintErrors(path, appliedVersion).lintErrors)
+			const regression = syntaxRegression(added, range)
+			try {
+				await verify(candidate, appliedVersion)
+				if (regression) {
+					await editCodeService.instantlyWriteFile({ uri: path, contents: before, expectedVersionId: appliedVersion })
+					await verify(before, model.getVersionId())
+				}
+			} catch {
+				throw new EditFailure('conflict', 'File changed or save could not be verified. Stopped to avoid overwriting changes. Review the current diff.')
+			}
+			if (regression) {
+				throw new EditFailure('rollback', 'Rolled back new syntax error at line ' + regression.startLineNumber + ': ' + regression.message.slice(0, 240))
+			}
+			readRevisions.set(key, stringHash(candidate, 0))
+			if (threadId && this._isPlanMode() && isPlanFilePath(path.fsPath, this.chatThreadService.state.allThreads[threadId]?.linkedPlanPath)) {
+				await this._syncSavedPlanFileToThread(threadId, path)
+			}
+			return { lintErrors: added.length ? added : null, editsApplied: edits.length, range }
+		}
 
 		this.validateParams = {
 			Read: (params: RawToolParamsObj) => {
@@ -539,6 +612,7 @@ export class ToolsService implements IToolsService {
 				// Capture the request budget before any await: parallel tool calls reset the shared
 				// field when they finish, so reading it later could see a nulled-out value.
 				const inputBudgetChars = this.currentToolInputBudgetChars
+				const readThread = this._getCurrentThreadId()
 				await assertAgentPathSafe(uri)
 				const ext = fileExtensionFromUri(uri)
 
@@ -581,6 +655,7 @@ export class ToolsService implements IToolsService {
 					throw new Error(`Read: file appears to be binary (contains NUL bytes): ${uri.fsPath}. Reading it as text would produce garbage; use shell tools if you need its raw contents.`)
 				}
 				const raw = data.value.toString()
+				readRevisions.set(revisionKey(readThread, uri), stringHash(raw.replace(/^\uFEFF/, ''), 0))
 				if (raw.length === 0) {
 					return { result: { kind: 'text', fileContents: '', totalNumLines: 0, firstLineNumber: 1 } }
 				}
@@ -862,42 +937,8 @@ export class ToolsService implements IToolsService {
 					if (!(await fileService.exists(path))) {
 						throw new Error(`StrReplace: file not found: ${path.fsPath}`)
 					}
-					await assertPathIsFile(path, 'StrReplace', fileService)
-					await voidModelService.initializeModel(path)
-					const { model } = await voidModelService.getModelSafe(path)
-					if (!model) {
-						throw new Error(`Could not open file: ${path.fsPath}`)
-					}
-					if (this.commandBarService.getStreamState(path) === 'streaming') {
-						throw new Error(`Another LLM is currently making changes to this file. Please stop streaming for now and ask the user to resume later.`)
-					}
-					await editCodeService.callBeforeApplyOrEdit(path)
-					// Await so the edit is durably saved to disk (and any save failure surfaces
-					// as a tool error) before we report success. The Read tool reads disk, so
-					// returning early would let the agent re-read stale/unwritten content.
-					await editCodeService.instantlyApplyStrReplace({ uri: path, oldString, newString, replaceAll })
-					// Durable on disk now; release before the lint wait so other mutating
-					// tools aren't blocked for 2s+. The finally below is a no-op fallback.
-					releaseLockOnce();
-
-				const lintErrorsPromise = Promise.resolve().then(async () => {
-					// The mutating lock MUST be released here even if computing lint
-					// errors or syncing the plan throws — otherwise every subsequent
-					// mutating/terminal tool is permanently blocked for the session.
-					try {
-						await this._waitForLintSettle(path, 2000)
-						const { lintErrors } = this._getLintErrors(path)
-						const syncThreadId = toolThreadId;
-						if (syncThreadId && this._isPlanMode() && isPlanFilePath(path.fsPath, this.chatThreadService.state.allThreads[syncThreadId]?.linkedPlanPath)) {
-							await this._syncSavedPlanFileToThread(syncThreadId, path);
-						}
-						return { lintErrors }
-					} finally {
-						releaseLockOnce();
-					}
-				})
-
-					return { result: lintErrorsPromise }
+					const result = guardedEdit(path, toolThreadId, [{ oldString, newString, replaceAll }], true).finally(releaseLockOnce)
+					return { result }
 				} catch (error) {
 					releaseLockOnce();
 					throw error;
@@ -933,36 +974,8 @@ export class ToolsService implements IToolsService {
 					if (!(await fileService.exists(path))) {
 						throw new Error(`ApplyPatch: file not found: ${path.fsPath}. Use Write to create a new file.`)
 					}
-					await assertPathIsFile(path, 'ApplyPatch', fileService)
-					await voidModelService.initializeModel(path)
-					if (this.commandBarService.getStreamState(path) === 'streaming') {
-						throw new Error(`Another LLM is currently making changes to this file. Please stop streaming for now and ask the user to resume later.`)
-					}
-
-					// Validate every edit against ONE snapshot and build the final content BEFORE
-					// touching the buffer: a failing edit means the file is not written at all.
-					const currentFile = await fileService.readFile(path)
-					const { content: patchedContent, appliedEdits } = applyPatchToContent(currentFile.value.toString(), edits)
-
-					await editCodeService.callBeforeApplyOrEdit(path)
-					await editCodeService.instantlyWriteFile({ uri: path, contents: patchedContent })
-					releaseLockOnce();
-
-					const lintErrorsPromise = Promise.resolve().then(async () => {
-						try {
-							await this._waitForLintSettle(path, 2000)
-							const { lintErrors } = this._getLintErrors(path)
-							const syncThreadId = toolThreadId;
-							if (syncThreadId && this._isPlanMode() && isPlanFilePath(path.fsPath, this.chatThreadService.state.allThreads[syncThreadId]?.linkedPlanPath)) {
-								await this._syncSavedPlanFileToThread(syncThreadId, path);
-							}
-							return { lintErrors, editsApplied: appliedEdits }
-						} finally {
-							releaseLockOnce();
-						}
-					})
-
-					return { result: lintErrorsPromise }
+					const result = guardedEdit(path, toolThreadId, edits, false).finally(releaseLockOnce)
+					return { result }
 				} catch (error) {
 					releaseLockOnce();
 					throw error;
@@ -1522,7 +1535,7 @@ export class ToolsService implements IToolsService {
 					const reason = result.stoppedByCharLimit
 						? ' the per-call character limit was reached'
 						: ''
-					out += `\n[Showing lines ${result.firstLineNumber}-${lastReturnedLine} of ${result.totalNumLines}${reason}. This is NOT the whole file. Continue with offset ${nextOffset} before planning or applying edits that may touch the remaining lines.]`
+					out += `\n[Showing lines ${result.firstLineNumber}-${lastReturnedLine} of ${result.totalNumLines}${reason}. Continue with offset ${nextOffset} only if you need the remaining lines.]`
 				}
 				if (result.lineTruncatedCount) {
 					out += `\n[${result.lineTruncatedCount} line${result.lineTruncatedCount === 1 ? ' was' : 's were'} clipped to the per-line length limit above; the displayed content of those lines is incomplete. Use Shell (e.g. sed -n '<n>p' or cut) if you need their full content.]`
@@ -1563,7 +1576,7 @@ export class ToolsService implements IToolsService {
 				const lintErrsString = (
 					this.voidSettingsService.state.globalSettings.includeToolLintErrors ?
 						(result.lintErrors ? ` Lint errors found after change:\n${stringifyLintErrors(result.lintErrors)}.\nIf this is related to a change made while calling this tool, you might want to fix the error.`
-							: ` No lint errors found.`)
+							: ` No new lint errors reported.`)
 						: '')
 
 				return `Change successfully made to ${params.path.fsPath}.${lintErrsString}`
@@ -1572,7 +1585,7 @@ export class ToolsService implements IToolsService {
 				const lintErrsString = (
 					this.voidSettingsService.state.globalSettings.includeToolLintErrors ?
 						(result.lintErrors ? ` Lint errors found after change:\n${stringifyLintErrors(result.lintErrors)}.\nIf this is related to a change made while calling this tool, you might want to fix the error.`
-							: ` No lint errors found.`)
+							: ` No new lint errors reported.`)
 						: '')
 
 				return `Applied ${result.editsApplied} edit${result.editsApplied === 1 ? '' : 's'} to ${params.path.fsPath} atomically.${lintErrsString}`
@@ -1581,7 +1594,7 @@ export class ToolsService implements IToolsService {
 				const lintErrsString = (
 					this.voidSettingsService.state.globalSettings.includeToolLintErrors ?
 						(result.lintErrors ? ` Lint errors found after change:\n${stringifyLintErrors(result.lintErrors)}.\nIf this is related to a change made while calling this tool, you might want to fix the error.`
-							: ` No lint errors found.`)
+							: ` No new lint errors reported.`)
 						: '')
 
 				return `Successfully wrote ${params.path.fsPath}.${lintErrsString}`
@@ -1697,9 +1710,10 @@ export class ToolsService implements IToolsService {
 		})
 	}
 
-	private _getLintErrors(uri: URI): { lintErrors: LintErrorItem[] | null } {
+	private _getLintErrors(uri: URI, version?: number): { lintErrors: LintErrorItem[] | null } {
 		const lintErrors = this.markerService
 			.read({ resource: uri })
+			.filter(l => version === undefined || l.modelVersionId === undefined || l.modelVersionId === version)
 			.filter(l => l.severity === MarkerSeverity.Error || l.severity === MarkerSeverity.Warning)
 			.slice(0, 100)
 			.map(l => ({

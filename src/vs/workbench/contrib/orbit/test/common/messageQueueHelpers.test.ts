@@ -4,10 +4,12 @@
  *--------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { QueuedUserMessage, queuedUserMessagesEqual } from '../../common/messageQueueHelpers.js';
 
 suite('messageQueueHelpers', () => {
+	ensureNoDisposablesAreLeakedInTestSuite();
 	const fileMessage = (path: string): QueuedUserMessage => ({
 		userMessage: 'Review this',
 		_chatSelections: [{
@@ -24,6 +26,11 @@ suite('messageQueueHelpers', () => {
 
 	test('does not discard a message with a different same-count attachment', () => {
 		assert.strictEqual(queuedUserMessagesEqual(fileMessage('/workspace/a.ts'), fileMessage('/workspace/b.ts')), false);
+	});
+
+	test('keeps a Build action distinct from an ordinary request with identical text', () => {
+		const message = { userMessage: 'Implement', llmInstructions: 'Instructions' };
+		assert.strictEqual(queuedUserMessagesEqual(message, { ...message, planBuild: true }), false);
 	});
 
 	test('compares image content rather than only image count', () => {

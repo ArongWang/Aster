@@ -125,6 +125,9 @@ export type LLMUsage = {
 	/** Anthropic prompt-cache read/write token counts, when available. */
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
+	/** Local cache-comparison metadata from a Responses completion, if supported. */
+	responseId?: string;
+	cacheDiagnostics?: { type?: string; reason?: string; comparisonReusableTokens?: number; cacheMissedTokens?: number };
 }
 
 export type OnText = (p: { fullText: string; fullReasoning: string; toolCall?: RawToolCallObj; toolCalls?: RawToolCallObj[] }) => void
@@ -135,6 +138,8 @@ export type AbortRef = { current: (() => void) | null }
 
 
 export type ToolPolicy = {
+	/** Only for the execution of a plan explicitly started with Build. */
+	trackPlanProgress?: boolean;
 	/** Allowlist of built-in tool names. If omitted, all built-in tools allowed unless denied. */
 	allowedBuiltinTools?: ToolName[];
 	/** Deny-list of built-in tool names. Applied before allowedBuiltinTools (deny-first). */
@@ -169,6 +174,7 @@ export type ServiceSendLLMMessageParams = {
 	logging: { loggingName: string, loggingExtras?: { [k: string]: any } };
 	modelSelection: ModelSelection | null;
 	modelSelectionOptions: ModelSelectionOptions | undefined;
+	responsesCacheComparisonId?: string;
 	overridesOfModel: OverridesOfModel | undefined;
 	onAbort: OnAbort;
 	/** When true, main process skips IPC onText events (e.g. sub-agents). */
@@ -187,6 +193,7 @@ export type SendLLMMessageParams = {
 
 	modelSelection: ModelSelection;
 	modelSelectionOptions: ModelSelectionOptions | undefined;
+	responsesCacheComparisonId?: string;
 	overridesOfModel: OverridesOfModel | undefined;
 
 	settingsOfProvider: SettingsOfProvider;

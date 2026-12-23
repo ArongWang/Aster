@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import {
 	commandBarThreadStatus,
 	formatRemoteTaskTerminalMessage,
@@ -39,6 +40,7 @@ const live = (overrides: Partial<RemoteTaskLiveState> = {}): RemoteTaskLiveState
 });
 
 suite('remoteTaskUiStatus', () => {
+	ensureNoDisposablesAreLeakedInTestSuite();
 	suite('remoteTaskUiPhase', () => {
 		test('returns idle when summary is missing', () => {
 			assert.strictEqual(remoteTaskUiPhase(undefined, undefined), 'idle');
@@ -189,8 +191,8 @@ suite('remoteTaskUiStatus', () => {
 			assert.strictEqual(remoteTaskUiPhaseStatusLabel('provisioning'), 'Setting up workspace');
 		});
 
-		test('running → Planning next moves (parity with local stream)', () => {
-			assert.strictEqual(remoteTaskUiPhaseStatusLabel('running'), 'Planning next moves');
+		test('running shows neutral activity like the local stream', () => {
+			assert.strictEqual(remoteTaskUiPhaseStatusLabel('running'), 'Working');
 		});
 
 		test('awaiting → Awaiting approval, failed → Failed, done → Done', () => {
@@ -320,14 +322,14 @@ suite('remoteTaskUiStatus', () => {
 			}), null);
 		});
 
-		test('running while waiting after user → Planning next moves', () => {
+		test('running while waiting for a reply shows activity', () => {
 			assert.strictEqual(remoteChatStatusLineLabel({
 				isStopping: false,
 				phase: 'running',
 				pendingApproval: false,
 				hasRemoteEvents: true,
 				tipMessages: [{ role: 'user', content: 'hi' }],
-			}), 'Planning next moves');
+			}), 'Working');
 		});
 
 		test('running with assistant text → null', () => {

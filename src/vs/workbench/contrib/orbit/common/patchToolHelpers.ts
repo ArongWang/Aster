@@ -3,6 +3,8 @@
  *  Licensed under the Apache License, Version 2.0. See LICENSE.txt for more information.
  *--------------------------------------------------------------------------------------*/
 
+import { EditFailure } from './editGuard.js';
+
 /**
  * Pure helpers for the `ApplyPatch` tool: several exact-text edits to ONE file, validated
  * and applied against a single in-memory snapshot so the write is all-or-nothing.
@@ -18,6 +20,13 @@ export type PatchEdit = {
 
 /** Upper bound on edits per call — keeps a single patch reviewable and bounded. */
 export const PATCH_MAX_EDITS = 100;
+
+/** Reject a patch if the editor model changed after the file snapshot was read. */
+export const assertPatchSnapshotVersion = (expectedVersion: number, currentVersion: number): void => {
+	if (expectedVersion !== currentVersion) {
+		throw new EditFailure('snapshot', 'The file changed after its snapshot was read. Refresh the affected lines before retrying. Nothing written.');
+	}
+};
 
 const asString = (value: unknown): string | null => (typeof value === 'string' ? value : null);
 
@@ -116,7 +125,7 @@ export const applyPatchToContent = (content: string, edits: PatchEdit[]): { cont
 		const occurrences = countOccurrences(working, oldString);
 
 		if (occurrences.length === 0) {
-			throw new Error(`ApplyPatch: ${label} — old_string was not found in the current file. The file changed since you read it, or the snippet does not match exactly (indentation, comments, or line endings). Re-read the file and retry with current content.`);
+			throw new Error(`ApplyPatch: ${label} — old_string was not found in the current file. The file changed since you read it, or the snippet does not match exactly (indentation, comments, or line endings). Check the target lines and retry once with the current anchor.`);
 		}
 		if (occurrences.length > 1 && !edit.replaceAll) {
 			throw new Error(`ApplyPatch: ${label} — old_string matches ${occurrences.length} locations, so the edit is ambiguous. Add more surrounding context to make it unique, or set replace_all: true for that edit. No changes were written.`);
@@ -136,3 +145,13 @@ export const applyPatchToContent = (content: string, edits: PatchEdit[]): { cont
 	}
 	return { content: finalContent, appliedEdits: edits.length };
 };
+
+/** Exact unique-match offsets in the editor's actual EOL representation. */
+export const replacementOffsets = (content: string, oldString: string, eol: string, replaceAll: boolean): { offsets: number[]; length: number } => {
+	if (!oldString) throw new Error('StrReplace: old_string must not be empty.')
+	const anchor = oldString.replace(/\r?\n/g, eol)
+	const offsets = countOccurrences(content, anchor)
+	if (offsets.length === 0) throw new Error('StrReplace: old_string not found. Re-read the target lines before retrying.')
+	if (!replaceAll && offsets.length > 1) throw new Error('StrReplace: old_string is not unique. Include adjacent context.')
+	return { offsets: offsets.reverse(), length: anchor.length }
+}

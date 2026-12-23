@@ -9,8 +9,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import OpenAI, { ClientOptions } from 'openai';
 /* eslint-enable */
 
-import { AnthropicLLMChatMessage, LLMUsage, RawToolParamsObj, LLMChatMessage, LLMFIMMessage, OnError, OnFinalMessage, OnText, OpenAILLMChatMessage, RawToolCallObj, ToolPolicy } from '../../common/sendLLMMessageTypes.js';
-import type { FetchProviderModelsMainParams, FetchProviderModelsResultPayload } from '../../common/sendLLMMessageTypes.js';
+import { AnthropicLLMChatMessage, FetchProviderModelsMainParams, FetchProviderModelsResultPayload, LLMUsage, RawToolParamsObj, LLMChatMessage, LLMFIMMessage, OnError, OnFinalMessage, OnText, OpenAILLMChatMessage, RawToolCallObj, ToolPolicy } from '../../common/sendLLMMessageTypes.js';
 import { ChatMode, displayInfoOfProviderName, ModelSelectionOptions, OverridesOfModel, ProviderName, SettingsOfProvider } from '../../common/orbitSettingsTypes.js';
 import { getSendableReasoningInfo, getModelCapabilities, getProviderCapabilities, getReservedOutputTokenSpace } from '../../common/modelCapabilities.js';
 import { extractReasoningWrapper, extractXMLToolsWrapper } from './extractGrammar.js';
@@ -21,6 +20,7 @@ import { generateUuid } from '../../../../../base/common/uuid.js';
 import { fetchWithEndpointPolicy, remoteHttpEndpointPolicyError } from '../../common/networkSecurity.js';
 import { applyOpenAICompatibleChatChunk, createOpenAICompatibleChatStreamState, OpenAICompatibleChatChunk } from '../../common/openAICompatibleStream.js';
 import { applyOpenAIResponsesEvent, createOpenAIResponsesStreamState } from '../../common/openAIResponsesStream.js';
+import { openAIResponsesCacheComparisonPayload, openAIResponsesToolPayloadOf, routeOpenAIResponsesSystemPrompts, shouldPutOpenAIResponsesInstructionsInInput } from '../../common/openAIResponsesRequest.js';
 import { anthropicBaseUrl, applySub2ApiModelMetadata, fetchModelListPayload, fixedBaseUrlOfProvider, fixedModelListUrlOfProvider, parseModelListPayload } from '../../common/modelDiscovery.js';
 
 
@@ -90,6 +90,7 @@ type SendChatParams_Internal = InternalCommonMessageParams & {
 	chatMode: ChatMode | null;
 	mcpTools: InternalToolInfo[] | undefined;
 	toolPolicy?: ToolPolicy;
+	responsesCacheComparisonId?: string;
 }
 
 export type { SendChatParams_Internal }
@@ -271,7 +272,7 @@ const rawToolCallObjOfParamsStr = (name: string, toolParamsStr: string, id: stri
  * endpoint they configured, and no Codex-private fields (`include`) are sent,
  * since generic gateways reject unknown parameters.
  */
-const sendOpenAICompatibleResponses = async ({ messages, onText, onFinalMessage, onError, settingsOfProvider, modelSelectionOptions, modelName: modelName_, _setAborter, providerName, chatMode, separateSystemMessage, overridesOfModel, mcpTools, toolPolicy }: SendChatParams_Internal) => {
+const sendOpenAICompatibleResponses = async ({ messages, onText, onFinalMessage, onError, settingsOfProvider, modelSelectionOptions, responsesCacheComparisonId, modelName: modelName_, _setAborter, providerName, chatMode, separateSystemMessage, overridesOfModel, mcpTools, toolPolicy }: SendChatParams_Internal) => {
 	const mcpToolNames = mcpTools?.map(t => t.name)
 	const {
 		modelName,
@@ -280,19 +281,21 @@ const sendOpenAICompatibleResponses = async ({ messages, onText, onFinalMessage,
 
 	const reasoningInfo = getSendableReasoningInfo('Chat', providerName, modelName_, modelSelectionOptions, overridesOfModel)
 	const tools = openAiCodexTools(chatMode, mcpTools, toolPolicy)
-	const toolPayload = tools && specialToolFormat === 'openai-style'
-		? { tools, tool_choice: 'auto', parallel_tool_calls: false }
-		: {}
+	const toolPayload = openAIResponsesToolPayloadOf(tools, specialToolFormat === 'openai-style')
 	const toolNameSet = new Set<string>(tools?.map(tool => tool.name) ?? [])
-
-	const { input, instructions } = buildOpenAiCodexInput(messages, separateSystemMessage, true)
-
 	const baseUrl = responsesBaseUrlOfProvider(providerName, settingsOfProvider)
 	if (!baseUrl) {
 		onError({ message: `${displayInfoOfProviderName(providerName).title}: set a base URL (e.g. https://your-gateway/v1) in Settings first.`, fullError: null })
 		return
 	}
 	const endpoint = baseUrl.replace(/\/+$/, '')
+
+	const { input, instructions } = buildOpenAiCodexInput(
+		messages,
+		separateSystemMessage,
+		true,
+		shouldPutOpenAIResponsesInstructionsInInput(endpoint, modelName_),
+	)
 	const customHeaders = providerName === 'openAICompatible'
 		? parseHeadersJSON(settingsOfProvider.openAICompatible.headersJSON) ?? {}
 		: {}
@@ -305,6 +308,7 @@ const sendOpenAICompatibleResponses = async ({ messages, onText, onFinalMessage,
 		input,
 		stream: true,
 		...toolPayload,
+		...openAIResponsesCacheComparisonPayload(responsesCacheComparisonId, !!responsesCacheComparisonId),
 	}
 	if (instructions) payload.instructions = instructions
 
@@ -684,13 +688,17 @@ const buildOpenAiCodexInput = (
 	messages: LLMChatMessage[],
 	separateSystemMessage: string | undefined,
 	includeToolCalls: boolean,
+	systemPromptInInput = false,
 ) => {
 	const instructions: string[] = []
-	if (separateSystemMessage) {
-		instructions.push(separateSystemMessage)
-	}
-
 	const input: OpenAiCodexInputItem[] = []
+	const developerInputPrompts: string[] = []
+	const addSystemPrompt = (text: string) => {
+		if (!text.trim()) return
+		if (systemPromptInInput) developerInputPrompts.push(text)
+		else instructions.push(text)
+	}
+	addSystemPrompt(separateSystemMessage ?? '')
 	const emittedToolCallIds = new Set<string>()
 	const pendingToolOutputs: Array<{ callId: string; output: string }> = []
 
@@ -716,7 +724,7 @@ const buildOpenAiCodexInput = (
 		if (message.role === 'system' || message.role === 'developer') {
 			const contentItems = toOpenAiCodexInputContent(message.role, message.content)
 			const text = contentItems.map(item => item.type === 'input_text' ? item.text : '').join('\n').trim()
-			if (text) instructions.push(text)
+			if (text) addSystemPrompt(text)
 			continue
 		}
 
@@ -761,6 +769,10 @@ const buildOpenAiCodexInput = (
 			})
 		}
 	}
+
+	const routedDeveloperPrompt = routeOpenAIResponsesSystemPrompts(developerInputPrompts, systemPromptInInput)
+	if (routedDeveloperPrompt.developerInputMessage) input.unshift(routedDeveloperPrompt.developerInputMessage)
+	if (routedDeveloperPrompt.instructions) instructions.push(routedDeveloperPrompt.instructions)
 
 	return {
 		input,

@@ -38,7 +38,39 @@ suite('OpenAI Responses stream assembler', () => {
 		])
 		assert.strictEqual(state.text, '我是 Codex，一个基于 GPT-6 的 AI 编程助手。')
 		assert.strictEqual(state.finished, true)
-		assert.deepStrictEqual(state.usage, { promptTokens: 3, completionTokens: 4, totalTokens: 7, cacheReadTokens: undefined })
+		assert.deepStrictEqual(state.usage, { promptTokens: 3, completionTokens: 4, totalTokens: 7, cacheReadTokens: undefined, responseId: 'resp_1' })
+	})
+
+	test('preserves provider-reported Responses cached input usage', () => {
+		const state = runEvents([{
+			type: 'response.completed',
+			response: {
+				id: 'resp_cache',
+				usage: { input_tokens: 4096, output_tokens: 64, total_tokens: 4160, input_tokens_details: { cached_tokens: 3072 } },
+				output: [messageItem('item_cache', 'done')],
+			},
+		}])
+		assert.deepStrictEqual(state.usage, { promptTokens: 4096, completionTokens: 64, totalTokens: 4160, cacheReadTokens: 3072, responseId: 'resp_cache' })
+	})
+
+	test('retains Responses cache-comparison diagnostics when returned', () => {
+		const state = runEvents([{
+			type: 'response.completed',
+			response: {
+				id: 'resp_diag',
+				usage: { input_tokens: 4096, output_tokens: 64, total_tokens: 4160 },
+				prompt_cache_diagnostics: {
+					type: 'miss',
+					reason: 'input_changed',
+					comparison_reusable_tokens: 1024,
+					cache_missed_tokens: 3072,
+				},
+				output: [messageItem('item_diag', 'done')],
+			},
+		}])
+		assert.deepStrictEqual(state.usage?.cacheDiagnostics, {
+			type: 'miss', reason: 'input_changed', comparisonReusableTokens: 1024, cacheMissedTokens: 3072,
+		})
 	})
 
 	// Regression for "我是 Codex…我是 Codex…" whole-sentence repetition: the final

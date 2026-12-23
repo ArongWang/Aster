@@ -4,9 +4,13 @@
  *--------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { BUILTIN_SUBAGENTS, getSubAgent, listSubAgents, getEffectiveDisallowedTools, setDisabledAgentTypes, setUserAgents, setProjectAgents, SubAgentDefinition } from '../../common/subAgentRegistry.js';
+import { builtinToolNamesForMode } from '../../common/prompt/prompts.js';
 
 suite('SubAgentRegistry', () => {
+	ensureNoDisposablesAreLeakedInTestSuite();
+
 	test('all agents have unique agentType', () => {
 		const names = BUILTIN_SUBAGENTS.map(a => a.agentType);
 		assert.strictEqual(new Set(names).size, names.length);
@@ -23,6 +27,7 @@ suite('SubAgentRegistry', () => {
 		const explore = getSubAgent('explore')!;
 		const disallowed = getEffectiveDisallowedTools(explore);
 		assert.ok(disallowed.includes('StrReplace'));
+		assert.ok(disallowed.includes('ApplyPatch'));
 		assert.ok(disallowed.includes('Write'));
 		assert.ok(disallowed.includes('Shell'));
 		assert.ok(disallowed.includes('AwaitShell'));
@@ -32,6 +37,7 @@ suite('SubAgentRegistry', () => {
 		const plan = getSubAgent('plan')!;
 		const disallowed = getEffectiveDisallowedTools(plan);
 		assert.ok(disallowed.includes('StrReplace'));
+		assert.ok(disallowed.includes('ApplyPatch'));
 		assert.ok(disallowed.includes('Shell'));
 		assert.ok(disallowed.includes('AwaitShell'));
 	});
@@ -40,6 +46,14 @@ suite('SubAgentRegistry', () => {
 		const general = getSubAgent('general')!;
 		const disallowed = getEffectiveDisallowedTools(general);
 		assert.strictEqual(disallowed.length, 0);
+	});
+
+	test('sub-agents cannot receive state-writing or plan tools from an empty deny list', () => {
+		const exposed = builtinToolNamesForMode('agent') ?? [];
+		const disallowed = getEffectiveDisallowedTools(getSubAgent('general')!);
+		for (const name of ['TodoWrite', 'create_plan', 'update_plan_section', 'add_plan_todo', 'mark_plan_item_complete'] as const) {
+			assert.ok(!exposed.filter(tool => !disallowed.includes(tool)).includes(name));
+		}
 	});
 
 	test('getSubAgent returns undefined for unknown name', () => {

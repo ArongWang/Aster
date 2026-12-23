@@ -7,6 +7,7 @@ import React, { useMemo, useRef } from 'react';
 import { ChatMessage } from '../../../../../../common/chatThreadServiceTypes.js';
 import { isABuiltinToolName } from '../../../../../../common/prompt/prompts.js';
 import { useTodoContext } from '../../contexts/TodoContext.js';
+import { useAccessor } from '../../../util/services.js';
 import { ChatBubble } from '../chatComponents/ChatBubble.js';
 import { ParallelToolGroup } from '../chatComponents/ParallelToolGroup.js';
 import { IsRunningType } from '../../../../../chatThreadService.js';
@@ -46,6 +47,7 @@ export const SidebarChatMessages = ({
 	workspaceRoot,
 }: SidebarChatMessagesProps) => {
 	const { liveTodos } = useTodoContext();
+	const executingPlan = useAccessor().get('IChatThreadService').isExecutingPlan(threadId);
 	const lastUserMessageIndex = [...userMessageIndices].reverse()
 		.find(index => !readOnlyMessageIndices?.has(index)) ?? null;
 
@@ -130,6 +132,7 @@ export const SidebarChatMessages = ({
 					|| (previousRole === 'assistant' && currentRole === 'user');
 				const isUserMessage = group.message.role === 'user';
 				const showTodoOnMessage = isUserMessage
+					&& executingPlan
 					&& i === lastUserMessageIndex
 					&& liveTodos.length > 0;
 				const previousThreadIdx = i > 0 ? threadMessageIndices?.get(i - 1) : undefined;
@@ -204,6 +207,7 @@ export const SidebarChatMessages = ({
 		isRunning,
 		scrollActions,
 		liveTodos,
+		executingPlan,
 		lastUserMessageIndex,
 		scrollContainerRef,
 		readOnlyMessageIndices,

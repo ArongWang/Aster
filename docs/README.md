@@ -19,6 +19,7 @@ Aster Editor follows the same documentation layout as [Void Editor](https://gith
 
 | Document | Description |
 |----------|-------------|
+| [ASTER_TOOL_CALL_EFFICIENCY_PLAN.md](./ASTER_TOOL_CALL_EFFICIENCY_PLAN.md) | Agent request cost, tool parallelism, prompt caching, context, and edit-recovery plan |
 | [plan-mode.md](./plan-mode.md) | Plan mode workflow, tools, and file format |
 | [aster-subagents.md](./aster-subagents.md) | Subagent system architecture and usage |
 | [browser-automation.md](./browser-automation.md) | Built-in `aster-ide-browser` MCP server: tools, CDP denylist, architecture |

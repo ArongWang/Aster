@@ -9,6 +9,7 @@ import { cloneTextQuote, textQuotesEqual } from './textQuoteAttachments.js';
 export type QueuedUserMessage = {
 	userMessage: string;
 	llmInstructions?: string;
+	planBuild?: boolean;
 	_chatSelections?: StagingSelectionItem[];
 	_images?: string[];
 	_textQuotes?: TextQuoteAttachment[];
@@ -65,6 +66,7 @@ const stagingSelectionsEqual = (left: StagingSelectionItem, right: StagingSelect
 export const queuedUserMessagesEqual = (left: QueuedUserMessage, right: QueuedUserMessage): boolean => {
 	return left.userMessage === right.userMessage
 		&& left.llmInstructions === right.llmInstructions
+		&& !!left.planBuild === !!right.planBuild
 		&& arraysEqual(left._images, right._images, (a, b) => a === b)
 		&& arraysEqual(left._chatSelections, right._chatSelections, stagingSelectionsEqual)
 		&& arraysEqual(left._textQuotes, right._textQuotes, textQuotesEqual);
